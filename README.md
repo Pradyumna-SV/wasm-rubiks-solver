@@ -39,7 +39,7 @@ npm install wasm-rubiks-solver
 ```
 
 ```javascript
-import init, { WasmSolver } from './pkg/wasm_rubiks_solver.js';
+import init, { WasmSolver } from 'wasm-rubiks-solver';
 
 async function run() {
     await init();
@@ -67,7 +67,7 @@ From Rust, use `CubeState::from_facelets` and `CubeState::to_facelets`.
 
 ```toml
 [dependencies]
-wasm-rubiks-solver = "0.1.0"
+wasm-rubiks-solver = "0.2.0"
 ```
 
 ```rust

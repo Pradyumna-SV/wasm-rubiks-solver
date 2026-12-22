@@ -1,9 +1,13 @@
 [package]
 name = "wasm-rubiks-solver"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A fast 2-Phase Rubik's Cube Solver in Rust, optimized for both native and WebAssembly."
 license = "MIT"
+repository = "https://github.com/Pradyumna-SV/wasm-rubiks-solver"
+homepage = "https://pradyumna-sv.github.io/wasm-rubiks-solver/"
+readme = "README.md"
+exclude = ["/pkg", "/index.html", "/worker.js"]
 
 [lib]
 path = "src/lib.rs"

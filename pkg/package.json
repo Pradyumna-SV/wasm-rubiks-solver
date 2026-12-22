@@ -2,7 +2,7 @@
   "name": "wasm-rubiks-solver",
   "type": "module",
   "description": "A fast 2-Phase Rubik's Cube Solver in Rust, optimized for both native and WebAssembly.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "files": [
     "wasm_rubiks_solver_bg.wasm",
@@ -13,5 +13,10 @@
   "types": "wasm_rubiks_solver.d.ts",
   "sideEffects": [
     "./snippets/*"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Pradyumna-SV/wasm-rubiks-solver.git"
+  },
+  "homepage": "https://pradyumna-sv.github.io/wasm-rubiks-solver/"
 }
