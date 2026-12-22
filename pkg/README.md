@@ -1,6 +1,6 @@
 # wasm-rubiks-solver
 
-A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves random scrambles in about 0.4 ms on average (0.6 ms in WebAssembly), with solutions averaging about 21.1 moves (typically 20–22, rarely 23). Solutions are short but not guaranteed optimal.
+A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves any cube in at most 20 moves, the fewest that is always enough. Random scrambles take about 1.1 ms on average (1.7 ms in WebAssembly), and half of them about 0.4 ms or less. Solutions are not guaranteed to be the shortest possible.
 
 ---
 
@@ -9,32 +9,34 @@ A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves r
 Uses Herbert Kociemba's 2-phase algorithm, with three additions that do most of the work:
 
 - **Exact distances near the goal.** All states within 7 moves of the end of phase 1, and within 9 moves of the end of phase 2, are stored in compact hash tables, reduced by the cube's symmetries. Those last moves are pruned almost perfectly.
-- **Six searches in one.** The cube and its inverse are each searched along three axes, and the shortest phase 1 wins.
-- **Promising results first.** A cheap estimate predicts which phase-1 results have a short finish, and decides how deeply to search each one.
+- **Six searches in one.** The cube and its inverse are each searched along three axes, side by side.
+- **Closing moves.** Besides plain two-phase solutions, the search looks for ones that end with up to four extra moves after phase 2. Trying these is much cheaper than searching phase 1 deeper.
+
+The search does not stop at a solution longer than 20 moves. Native builds search the hardest cubes, about one in 30, on all cores. A few very symmetric cubes still take much longer than any random one: the superflip takes about 0.6 s natively and 1.1 s in WebAssembly, and the slowest found so far took 2.9 s. Use `solve_profiled_with_time_limit` in Rust if that matters.
 
 The solver uses about 9.5 MB of tables. The WASM build uses 9.9 MB of memory in total.
 
 **Two initialization modes:**
 
-- **Embedded** — the tables that are slow to compute (~5 MB) are compiled into the binary. The rest are generated at startup, in about 0.4 s.
+- **Embedded** — the tables that are slow to compute (~8 MB) are compiled into the binary. The rest are generated at startup, in about 0.15 s.
 - **Dynamic** — tables are passed in as a byte array at runtime via `new WasmSolver(bytes)`. Build without the default `embedded-tables` feature (see below) to get a WASM file of about 90 KB, and serve `pruning_tables.bin` separately.
 
 ---
 
 ## Benchmarks
 
-1,000 random cubes (60 random turns each), solved one at a time on a single thread, native build, Intel Core i7-1255U:
+100,000 random cubes (60 random turns each), solved one at a time, native build, Intel Core i7-1255U:
 
 | Metric | Result |
 |---|---|
-| Solved | 1000/1000 |
-| Mean solve time | 0.41 ms |
-| Median / 95th percentile | 0.27 ms / 1.3 ms |
-| Slowest solve | 2.8 ms |
-| Average solution length | 21.12 moves |
-| Maximum solution length | 23 moves |
+| Solved | 100,000/100,000 |
+| Mean solve time | 1.1 ms |
+| Median / 99th percentile | 0.38 ms / 10 ms |
+| Slowest solve | 36 ms |
+| Average solution length | 19.78 moves |
+| Maximum solution length | 20 moves |
 
-The WASM build averaged 0.57 ms over 3,000 scrambles in Node 18. A single solve on an idle page takes longer, around 1–2 ms, because the CPU caches are cold.
+The WASM build averaged 1.7 ms over 50,000 scrambles in Node 18. About one in 350 took over 40 ms, and the slowest took 93 ms. It always uses a single thread.
 
 The WASM build needs a browser with WebAssembly SIMD (Chrome 91, Firefox 89, Safari 16.4 or later).
 

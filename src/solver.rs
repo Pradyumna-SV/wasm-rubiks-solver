@@ -6,12 +6,19 @@
 //! table (reduced by the 16 symmetries that keep the U-D axis), so the last 7 to 9 moves of each
 //! phase are pruned almost perfectly, and that is where nearly all the work is.
 //!
-//! The tables keep only a fingerprint of each state. A false match costs a little time, and a
-//! state that did not fit in its bucket can cost a slightly longer solution. Neither can produce a
-//! wrong solution, because the search only stops at a solved cube.
+//! No position needs more than 20 moves, and the search does not settle for more. It looks for a
+//! solution made of phase 1, a phase 2 of limited length, and up to four closing moves that
+//! leave the subgroup again. Long phase-2 parts are tried first, because the longer that part may
+//! be, the more likely each phase-1 result is to have one.
+//!
+//! The tables are approximate. A false match costs a little time, and a state that did not fit
+//! hides some of the solutions through it. Neither can produce a wrong solution, because the search
+//! only stops at a solved cube.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::{
@@ -33,32 +40,24 @@ const PHASE1_NEAR: usize = 7;
 const PHASE2_NEAR: usize = 9;
 const PHASE2_EXACT: usize = 7;
 
-const MAX_PHASE2: usize = 18;
-/// Longest solution accepted before phase 1 has been searched past `REVISIT_DEPTH`.
-const USUAL_MAX_LENGTH: usize = 23;
-/// Once phase 1 is exhausted to this depth, go back over its results with a deeper phase 2.
-const REVISIT_DEPTH: usize = 10;
-/// Phase-1 results remembered for that second look.
-const MAX_SAVED: usize = 400;
+/// Every cube can be solved in this many moves.
+const MAX_LENGTH: usize = 20;
+/// Longest phase 2 worth searching for.
+const MAX_PHASE2: usize = 12;
+/// The same after a very short phase 1, where only shortening a solution is at stake.
+const MAX_PHASE2_AFTER_SHORT: usize = 10;
+const MAX_TAIL: usize = 4;
 /// Below this phase-1 depth the search is so cheap that it always runs to the end, which keeps
 /// solutions of nearly solved cubes short.
 const CHEAP_PHASE1: usize = 7;
+/// The deep search starts with a phase 2 of at most this many moves, followed by closing moves. Only
+/// about one cube in 30 gets there. For those the search is slow enough that looking for symmetry
+/// and starting threads pay off.
+const DEEP_PHASE2: usize = 9;
 
 const TABLE_CACHE_PATH: &str = "pruning_tables.bin";
 /// Bump whenever the contents of the tables change, to force regeneration.
-const TABLE_MAGIC: &[u8; 12] = b"RUBIK2PH_V6\0";
-
-/// How deep to search phase 2 from a phase-1 result, given the sum of its two phase-2 lower
-/// bounds. That sum predicts very well which results have a short finish: one with 14 is about
-/// ten times as likely as one with 18 to finish within 12 moves. `None` skips the result for now.
-fn phase2_budget(phase1_length: usize, bound_sum: usize) -> Option<usize> {
-    let deep = if phase1_length <= 9 { 16 } else { 14 };
-    match bound_sum {
-        s if s <= deep => Some(12),
-        s if s <= 17 => Some(11),
-        _ => None,
-    }
-}
+const TABLE_MAGIC: &[u8; 12] = b"RUBIK2PH_V8\0";
 
 // ---------- Symmetries ----------
 
@@ -66,6 +65,9 @@ fn phase2_budget(phase1_length: usize, bound_sum: usize) -> Option<usize> {
 struct Symmetry([usize; 54]);
 
 impl Symmetry {
+    /// Bit of the index in `about_ud_axis` that tells whether U and D trade places.
+    const SWAPS_UD: usize = 4;
+
     fn new(transform: impl Fn([i32; 3]) -> [i32; 3]) -> Self {
         Self(std::array::from_fn(|i| {
             let (position, normal) = sticker_geometry(i);
@@ -79,7 +81,7 @@ impl Symmetry {
         std::array::from_fn(|k| {
             Self::new(|[mut x, mut y, mut z]| {
                 if k & 8 != 0 { x = -x; }
-                if k & 4 != 0 { (x, y) = (-x, -y); }
+                if k & Self::SWAPS_UD != 0 { (x, y) = (-x, -y); }
                 for _ in 0..k & 3 { (x, z) = (z, -x); }
                 [x, y, z]
             })
@@ -175,6 +177,7 @@ struct Coordinates {
     twist_move: Vec<[u16; 18]>,
     slice_move: Vec<[u16; 18]>,
     corner_move: Vec<[u16; 10]>,
+    /// Moves of one half of the U/D edges; see `Phase2State`.
     edge_move: Vec<[u16; 10]>,
     slice_perm_move: Vec<[u8; 10]>,
 
@@ -188,10 +191,8 @@ struct Coordinates {
     corner_class: Vec<(u16, u8)>,
     edge_conjugate: Vec<[u16; SYMMETRIES]>,
     slice_perm_conjugate: Vec<[u8; SYMMETRIES]>,
-
-    /// Phase-2 lower bounds from corners or U/D edges, each with the slice edges; 4 bits each.
-    corner_bound: Vec<u8>,
-    edge_bound: Vec<u8>,
+    /// The half with each four positions, packed 3 bits each.
+    edge_half: Vec<u16>,
 }
 
 /// Classes needed to enumerate states, but not to solve.
@@ -231,34 +232,16 @@ fn permutation_move_table(turned: &[[u8; 8]; 10]) -> Vec<[u16; 10]> {
         .collect()
 }
 
-#[inline(always)]
-fn nibble(table: &[u8], index: usize) -> usize {
-    (table[index / 2] >> (index % 2 * 4) & 15) as usize
+/// Every ordered choice of 4 out of 8 positions. The index in this list identifies the choice.
+fn edge_halves() -> Vec<[u8; 4]> {
+    (0..8u32.pow(4))
+        .map(|i| [i >> 9 & 7, i >> 6 & 7, i >> 3 & 7, i & 7].map(|p| p as u8))
+        .filter(|h| (0..4).all(|i| !h[..i].contains(&h[i])))
+        .collect()
 }
 
-/// Exact distance to solved for a pair of phase-2 coordinates, 4 bits each.
-fn bound_table(perm_move: &[[u16; 10]], slice_move: &[[u8; 10]]) -> Vec<u8> {
-    const UNKNOWN: usize = 15;
-    let size = PERMS * SLICE_PERMS;
-    let mut table = vec![0xff; size / 2];
-    table[0] = 0xf0;
-    // Rescanning the table for each depth needs no queue, so peak memory stays low.
-    for depth in 0.. {
-        let mut changed = false;
-        for index in 0..size {
-            if nibble(&table, index) != depth { continue; }
-            let (p, s) = (index / SLICE_PERMS, index % SLICE_PERMS);
-            for (&np, &ns) in perm_move[p].iter().zip(&slice_move[s]) {
-                let next = np as usize * SLICE_PERMS + ns as usize;
-                if nibble(&table, next) == UNKNOWN {
-                    table[next / 2] ^= ((UNKNOWN ^ (depth + 1)) as u8) << (next % 2 * 4);
-                    changed = true;
-                }
-            }
-        }
-        if !changed { break; }
-    }
-    table
+fn pack_half(positions: [u8; 4]) -> usize {
+    positions.iter().fold(0, |packed, &p| packed << 3 | p as usize)
 }
 
 impl Coordinates {
@@ -284,8 +267,15 @@ impl Coordinates {
 
         let turns = PHASE2_MOVES.map(|m| solved.apply_moves(&[m]));
         let corner_move = permutation_move_table(&turns.map(|t| t.cp));
-        let edge_move =
-            permutation_move_table(&turns.map(|t| std::array::from_fn(|i| t.ep[i])));
+        let halves = edge_halves();
+        let mut edge_half = vec![0; 8usize.pow(4)];
+        for (i, &half) in halves.iter().enumerate() { edge_half[pack_half(half)] = i as u16; }
+        // Where each move sends the piece at each position.
+        let sends = turns.map(|t| {
+            let mut to = [0; 12];
+            for (i, &from) in t.ep.iter().enumerate() { to[from as usize] = i as u8; }
+            to
+        });
         let slice_perm_move: Vec<[u8; 10]> = (0..SLICE_PERMS)
             .map(|c| {
                 let perm = decode_permutation::<4>(c);
@@ -313,11 +303,15 @@ impl Coordinates {
                 })
                 .collect(),
             corner_class: std::mem::take(&mut corner.of),
-            edge_conjugate: (0..PERMS)
-                .map(|c| {
-                    let perm = decode_permutation::<8>(c);
-                    edge_maps.map(|map| permutation_rank(&conjugate_permutation(&perm, &map)) as u16)
-                })
+            edge_conjugate: halves
+                .iter()
+                .map(|half| edge_maps.map(|map| {
+                    let mut image = [0; 4];
+                    for (piece, &position) in half.iter().enumerate() {
+                        image[map[piece] as usize % 4] = map[position as usize];
+                    }
+                    edge_half[pack_half(image)]
+                }))
                 .collect(),
             slice_perm_conjugate: (0..SLICE_PERMS)
                 .map(|c| {
@@ -328,10 +322,12 @@ impl Coordinates {
                     })
                 })
                 .collect(),
-            corner_bound: bound_table(&corner_move, &slice_perm_move),
-            edge_bound: bound_table(&edge_move, &slice_perm_move),
+            edge_move: halves
+                .iter()
+                .map(|half| sends.map(|to| edge_half[pack_half(half.map(|p| to[p as usize]))]))
+                .collect(),
+            edge_half,
             corner_move,
-            edge_move,
             slice_perm_move,
         };
         (coordinates, EnumerationClasses { twist, corner })
@@ -341,47 +337,52 @@ impl Coordinates {
     #[inline(always)]
     fn phase1_key(&self, flip: u16, twist: u16, slice: u16) -> u64 {
         let [class, s] = self.twist_class[twist as usize];
-        let s = s as usize % SYMMETRIES;
-        let rest = self.flip_low[flip as usize % 64][s]
-            ^ self.flip_high[flip as usize / 64][s]
-            ^ self.slice_and_flip[slice as usize][s];
-        ((class as u32) << 20 | rest) as u64
+        self.phase1_key_as(flip as usize, slice as usize, class as u32, s as usize % SYMMETRIES)
     }
 
     /// Identifies a phase-2 state up to symmetry: corner class, then U/D edges, then slice edges.
     #[inline(always)]
     fn phase2_key(&self, state: Phase2State) -> u64 {
         let (class, s) = self.corner_class[state.corners as usize];
-        let s = s as usize % SYMMETRIES;
-        (class as u64) << 21
-            | (self.edge_conjugate[state.edges as usize][s] as u64) << 5
-            | self.slice_perm_conjugate[state.slice as usize][s] as u64
+        self.phase2_key_as(state, class, s as usize % SYMMETRIES)
+    }
+
+    /// The key of a state whose corners symmetry `s` maps to the representative of `class`.
+    #[inline(always)]
+    fn phase2_key_as(&self, state: Phase2State, class: u16, s: usize) -> u64 {
+        let [u, d] = state.edges.map(|half| self.edge_conjugate[half as usize][s] as u64);
+        let (u, d) = if s & Symmetry::SWAPS_UD != 0 { (d, u) } else { (u, d) };
+        (class as u64) << 27 | u << 16 | d << 5 | self.slice_perm_conjugate[state.slice as usize][s] as u64
     }
 
     #[inline(always)]
-    fn phase2_bounds(&self, state: Phase2State) -> (usize, usize) {
-        let slice = state.slice as usize;
-        (
-            nibble(&self.corner_bound, state.corners as usize * SLICE_PERMS + slice),
-            nibble(&self.edge_bound, state.edges as usize * SLICE_PERMS + slice),
-        )
+    fn phase1_key_as(&self, flip: usize, slice: usize, class: u32, s: usize) -> u64 {
+        let rest = self.flip_low[flip % 64][s] ^ self.flip_high[flip / 64][s] ^ self.slice_and_flip[slice][s];
+        (class << 20 | rest) as u64
     }
 
     #[inline(always)]
     fn phase2_neighbours(&self, state: Phase2State) -> [Phase2State; 10] {
         let corners = &self.corner_move[state.corners as usize];
-        let edges = &self.edge_move[state.edges as usize];
+        let [u, d] = state.edges.map(|half| &self.edge_move[half as usize]);
         let slice = &self.slice_perm_move[state.slice as usize];
-        std::array::from_fn(|i| Phase2State { corners: corners[i], edges: edges[i], slice: slice[i] })
+        std::array::from_fn(|i| Phase2State {
+            corners: corners[i], edges: [u[i], d[i]], slice: slice[i],
+        })
     }
 }
 
-#[derive(Clone, Copy)]
-struct Phase2State { corners: u16, edges: u16, slice: u8 }
+#[derive(Clone, Copy, PartialEq)]
+struct Phase2State {
+    corners: u16,
+    /// Where the four U edges are, and where the four D edges are, as indices into `edge_halves`.
+    /// Tables of one half are tiny next to tables of all eight.
+    edges: [u16; 2],
+    slice: u8,
+}
 
 impl Phase2State {
-    const SOLVED: Self = Self { corners: 0, edges: 0, slice: 0 };
-    fn is_solved(self) -> bool { self.corners == 0 && self.edges == 0 && self.slice == 0 }
+    const SOLVED: Self = Self { corners: 0, edges: [0, 984], slice: 0 };
 }
 
 // ---------- Near-goal tables ----------
@@ -397,50 +398,77 @@ fn bucket(hash: u64, buckets: usize) -> usize { (((hash >> 32) * buckets as u64)
 #[derive(Clone, Copy, Default)]
 struct Slot { bucket: u32, fingerprint: u16 }
 
-/// Distances of the states near a goal: buckets of 16 little-endian `u16`s, each a 12-bit
-/// fingerprint above a 4-bit distance. One lookup reads exactly one bucket and never branches on
-/// its contents, so the CPU can run many lookups at once.
-struct DistanceTable { buckets: Cow<'static, [u8]> }
+/// What a table knows about a state: its distance to the goal and, if every shortest way there
+/// starts with a turn about the same axis, which one.
+#[derive(Clone, Copy, PartialEq)]
+struct Hint(u8);
 
-impl DistanceTable {
+impl Hint {
+    const FAR: Self = Self(0xff);
+    /// Passed the filter; says nothing else.
+    const MAYBE_NEAR: Self = Self(0x1f);
+    const ANY_AXIS: u8 = 3;
+
+    fn new(distance: u8, axis: u8) -> Self { Self(axis << 3 | distance) }
+
+    /// The distance, or something larger than any distance in the tables.
+    #[inline(always)]
+    fn distance(self) -> usize { if self == Self::FAR { 15 } else { self.0 as usize & 7 } }
+
+    /// The axis (U-D, F-B or L-R, or `ANY_AXIS`) seen through a symmetry. The odd ones swap the
+    /// last two.
+    #[inline(always)]
+    fn axis(self, symmetry: u8) -> u8 { swap_axis(self.0 >> 3 & 3, symmetry) }
+}
+
+#[inline(always)]
+fn swap_axis(axis: u8, symmetry: u8) -> u8 {
+    if symmetry & 1 != 0 && (axis == 1 || axis == 2) { 3 - axis } else { axis }
+}
+
+/// Hints for the states near a goal: buckets of 16 little-endian `u16`s, each an 11-bit
+/// fingerprint above a 5-bit hint. One lookup reads exactly one bucket and never branches on its
+/// contents, so the CPU can run many lookups at once.
+struct HintTable { buckets: Cow<'static, [u8]> }
+
+impl HintTable {
     const BUCKET: usize = 32;
-    const FAR: usize = 15;
 
     #[inline(always)]
     fn slot(&self, key: u64) -> Slot {
         let h = hash(key);
-        let fingerprint = (h >> 16 & 0xfff) as u16;
+        let fingerprint = (h >> 16 & 0x7ff) as u16;
         Slot {
             bucket: bucket(h, self.buckets.len() / Self::BUCKET) as u32,
-            fingerprint: (fingerprint | (fingerprint == 0) as u16) << 4,
+            fingerprint: (fingerprint | (fingerprint == 0) as u16) << 5,
         }
     }
 
-    /// The distance of the state, or `FAR` if it is not in the table.
+    /// What is known about the state, or `FAR` if it is not in the table.
     #[inline(always)]
-    fn get(&self, slot: Slot) -> usize {
+    fn get(&self, slot: Slot) -> Hint {
         let start = slot.bucket as usize * Self::BUCKET;
         let entries: &[u8; Self::BUCKET] =
             self.buckets[start..start + Self::BUCKET].try_into().unwrap();
         let mut found = 0;
         for &entry in entries.as_chunks::<2>().0 {
             let entry = u16::from_le_bytes(entry);
-            found |= if entry & 0xfff0 == slot.fingerprint { entry & 15 | 16 } else { 0 };
+            found |= if entry & 0xffe0 == slot.fingerprint { entry & 31 | 32 } else { 0 };
         }
-        if found == 0 { Self::FAR } else { found as usize & 15 }
+        if found == 0 { Hint::FAR } else { Hint(found as u8 & 31) }
     }
 
     /// `states` must be in order of distance, so that only the farthest can fail to fit.
-    fn build(states: &[(u64, u8)], buckets: usize) -> Self {
+    fn build(states: impl Iterator<Item = (u64, Hint)>, buckets: usize) -> Self {
         let mut table = Self { buckets: vec![0; buckets * Self::BUCKET].into() };
-        for &(key, distance) in states {
+        for (key, hint) in states {
             let slot = table.slot(key);
             let start = slot.bucket as usize * Self::BUCKET;
             for entry in table.buckets.to_mut()[start..start + Self::BUCKET].chunks_exact_mut(2) {
                 let value = u16::from_le_bytes([entry[0], entry[1]]);
-                if value & 0xfff0 == slot.fingerprint { break; }
+                if value & 0xffe0 == slot.fingerprint { break; }
                 if value == 0 {
-                    entry.copy_from_slice(&(slot.fingerprint | distance as u16).to_le_bytes());
+                    entry.copy_from_slice(&(slot.fingerprint | hint.0 as u16).to_le_bytes());
                     break;
                 }
             }
@@ -497,81 +525,146 @@ impl NearSet {
     }
 }
 
-/// Every state within `depth` moves of the goal, nearest first.
-fn enumerate(goal: u64, depth: usize, neighbours: impl Fn(u64, &mut Vec<u64>)) -> Vec<(u64, u8)> {
-    let mut seen = HashSet::from([goal]);
-    let mut states = vec![(goal, 0)];
+/// One bit per hashed key: set if the state might be near the goal, clear if it is certainly not
+/// (short of the few states the enumeration missed).
+struct Filter { bits: Cow<'static, [u8]> }
+
+impl Filter {
+    #[inline(always)]
+    fn position(key: u64, size: usize) -> (usize, u8) {
+        let h = hash(key);
+        (bucket(h, size), 1 << (h >> 24 & 7))
+    }
+
+    #[inline(always)]
+    fn allows(&self, key: u64) -> bool {
+        let (byte, bit) = Self::position(key, self.bits.len());
+        self.bits[byte] & bit != 0
+    }
+}
+
+/// The keys of every state within `depth` moves of the goal, nearest first. A state whose class is
+/// itself symmetric has several equivalent keys, and a lookup may use any of them, so `images`
+/// lists them all.
+fn enumerate(
+    goal: u64, depth: usize,
+    images: impl Fn(u64, &mut Vec<u64>), neighbours: impl Fn(u64, &mut Vec<u64>),
+) -> Vec<(u64, u8)> {
+    let mut seen = HashSet::new();
+    let mut states = Vec::new();
+    let mut same = Vec::new();
+    let mut add = |key: u64, distance: u8, states: &mut Vec<(u64, u8)>| {
+        if seen.contains(&key) { return; }
+        images(key, &mut same);
+        states.extend(same.drain(..).filter(|&key| seen.insert(key)).map(|key| (key, distance)));
+    };
+    add(goal, 0, &mut states);
     let mut start = 0;
     let mut next = Vec::new();
     for distance in 1..=depth as u8 {
         let end = states.len();
         for i in start..end {
+            // Equivalent keys have equivalent neighbours, whose images are added anyway.
             neighbours(states[i].0, &mut next);
-            for key in next.drain(..) {
-                if seen.insert(key) { states.push((key, distance)); }
-            }
+            for key in next.drain(..) { add(key, distance, &mut states); }
         }
         start = end;
     }
     states
 }
 
+
 /// The tables that take too long to compute at startup, stored in `pruning_tables.bin`.
 struct NearTables {
-    phase1: DistanceTable,
-    phase2_exact: DistanceTable,
+    /// Phase-1 states within `PHASE1_NEAR + 1` moves.
+    phase1_filter: Filter,
+    phase1: HintTable,
+    phase2_exact: HintTable,
     phase2_within_8: NearSet,
     phase2_within_9: NearSet,
 }
 
 impl NearTables {
     /// Buckets in each table, in file order. Fuller tables are smaller but less accurate.
-    const PHASE1_BUCKETS: usize = 70_000;
-    const PHASE2_EXACT_BUCKETS: usize = 5_100;
+    const PHASE1_BUCKETS: usize = 78_000;
+    const PHASE2_EXACT_BUCKETS: usize = 6_400;
     const WITHIN_8_BUCKETS: usize = 32_000;
-    const WITHIN_9_BUCKETS: usize = 142_000;
-    const SIZES: [usize; 4] = [
-        Self::PHASE1_BUCKETS * DistanceTable::BUCKET,
-        Self::PHASE2_EXACT_BUCKETS * DistanceTable::BUCKET,
+    const WITHIN_9_BUCKETS: usize = 158_000;
+    const FILTER_SIZE: usize = 1_950_000;
+    const SIZES: [usize; 5] = [
+        Self::FILTER_SIZE,
+        Self::PHASE1_BUCKETS * HintTable::BUCKET,
+        Self::PHASE2_EXACT_BUCKETS * HintTable::BUCKET,
         Self::WITHIN_8_BUCKETS * NearSet::BUCKET,
         Self::WITHIN_9_BUCKETS * NearSet::BUCKET,
     ];
 
     fn generate(c: &Coordinates, classes: &EnumerationClasses) -> Self {
-        // A class representative may itself be symmetric. Its stabilizer then links several keys
-        // that are really the same state, so expand all of them.
-        let phase1 = enumerate(c.phase1_key(0, 0, SOLVED_SLICE as u16), PHASE1_NEAR, |key, out| {
+        let phase1_images = |key: u64, out: &mut Vec<u64>| {
+            let (slice, flip, class) =
+                (key as usize & 511, key as usize >> 9 & 2047, (key >> 20) as usize);
+            let stabilizer = &classes.twist.stabilizers[class];
+            out.extend(stabilizer.iter().map(|&s| c.phase1_key_as(flip, slice, class as u32, s)));
+        };
+        let phase1_neighbours = |key: u64, out: &mut Vec<u64>| {
             let (slice, flip) = (key as usize & 511, key as usize >> 9 & 2047);
-            let class = (key >> 20) as usize;
-            let twist = classes.twist.representatives[class];
-            for &s in &classes.twist.stabilizers[class] {
-                let both = c.flip_low[flip % 64][s] ^ c.flip_high[flip / 64][s] ^ c.slice_and_flip[slice][s];
-                let (slice, flip) = (both as usize & 511, both as usize >> 9);
-                for m in 0..18 {
-                    out.push(c.phase1_key(
-                        c.flip_move[flip][m], c.twist_move[twist][m], c.slice_move[slice][m],
-                    ));
-                }
+            let twist = classes.twist.representatives[(key >> 20) as usize];
+            out.extend((0..18).map(|m| c.phase1_key(
+                c.flip_move[flip][m], c.twist_move[twist][m], c.slice_move[slice][m],
+            )));
+        };
+        let start = c.phase1_key(0, 0, SOLVED_SLICE as u16);
+        let phase1 = enumerate(start, PHASE1_NEAR, phase1_images, phase1_neighbours);
+
+        // One move further there are ten times as many states: too many to list, but not to mark.
+        let mut bits = vec![0; Self::FILTER_SIZE];
+        let (mut next, mut same) = (Vec::new(), Vec::new());
+        for &(key, distance) in &phase1 {
+            next.push(key);
+            if distance as usize == PHASE1_NEAR { phase1_neighbours(key, &mut next); }
+            for key in next.drain(..) { phase1_images(key, &mut same); }
+            for key in same.drain(..) {
+                let (byte, bit) = Filter::position(key, bits.len());
+                bits[byte] |= bit;
             }
-        });
-        let phase2 = enumerate(c.phase2_key(Phase2State::SOLVED), PHASE2_NEAR, |key, out| {
-            let (slice, edges) = (key as usize & 31, key as usize >> 5 & 0xffff);
-            let class = (key >> 21) as usize;
-            let corners = classes.corner.representatives[class] as u16;
-            for &s in &classes.corner.stabilizers[class] {
-                let state = Phase2State {
-                    corners,
-                    edges: c.edge_conjugate[edges][s],
-                    slice: c.slice_perm_conjugate[slice][s],
-                };
-                out.extend(c.phase2_neighbours(state).map(|n| c.phase2_key(n)));
-            }
-        });
+        }
+
+        let phase2_state = |key: u64| Phase2State {
+            corners: classes.corner.representatives[(key >> 27) as usize] as u16,
+            edges: [(key >> 16 & 2047) as u16, (key >> 5 & 2047) as u16],
+            slice: key as u8 & 31,
+        };
+        let phase2 = enumerate(
+            c.phase2_key(Phase2State::SOLVED), PHASE2_NEAR,
+            |key, out| {
+                let class = (key >> 27) as usize;
+                let stabilizer = &classes.corner.stabilizers[class];
+                out.extend(stabilizer.iter().map(|&s| c.phase2_key_as(phase2_state(key), class as u16, s)));
+            },
+            |key, out| out.extend(c.phase2_neighbours(phase2_state(key)).map(|n| c.phase2_key(n))),
+        );
         let within = |d: usize| phase2.iter().take_while(move |s| s.1 as usize <= d);
-        let exact = within(PHASE2_EXACT).count();
+        let phase2_hints = within(PHASE2_EXACT).map(|&(key, d)| (key, Hint::new(d, Hint::ANY_AXIS)));
+
+        let distances: HashMap<u64, u8> = phase1.iter().copied().collect();
+        let phase1_hints = phase1.iter().map(|&(key, distance)| {
+            let mut neighbours = Vec::with_capacity(18);
+            phase1_neighbours(key, &mut neighbours);
+            let closer = |axis: &u8| (0..6).any(|m| {
+                let neighbour = neighbours[*axis as usize * 6 + m];
+                distances.get(&neighbour).is_some_and(|&d| d < distance)
+            });
+            let mut axes = (0..3).filter(closer);
+            let axis = match (axes.next(), axes.next()) {
+                (Some(axis), None) => axis,
+                _ => Hint::ANY_AXIS,
+            };
+            (key, Hint::new(distance, axis))
+        });
         Self {
-            phase1: DistanceTable::build(&phase1, Self::PHASE1_BUCKETS),
-            phase2_exact: DistanceTable::build(&phase2[..exact], Self::PHASE2_EXACT_BUCKETS),
+            phase1_filter: Filter { bits: bits.into() },
+            phase1: HintTable::build(phase1_hints, Self::PHASE1_BUCKETS),
+            phase2_exact: HintTable::build(phase2_hints, Self::PHASE2_EXACT_BUCKETS),
             phase2_within_8: NearSet::build(within(8), Self::WITHIN_8_BUCKETS),
             phase2_within_9: NearSet::build(within(9), Self::WITHIN_9_BUCKETS),
         }
@@ -591,8 +684,9 @@ impl NearTables {
         }).into_iter();
         let mut next = || parts.next().expect("one part per table");
         Some(Self {
-            phase1: DistanceTable { buckets: next() },
-            phase2_exact: DistanceTable { buckets: next() },
+            phase1_filter: Filter { bits: next() },
+            phase1: HintTable { buckets: next() },
+            phase2_exact: HintTable { buckets: next() },
             phase2_within_8: NearSet { buckets: next() },
             phase2_within_9: NearSet { buckets: next() },
         })
@@ -600,7 +694,7 @@ impl NearTables {
 
     fn to_bytes(&self) -> Vec<u8> {
         [
-            &TABLE_MAGIC[..], &self.phase1.buckets, &self.phase2_exact.buckets,
+            &TABLE_MAGIC[..], &self.phase1_filter.bits, &self.phase1.buckets, &self.phase2_exact.buckets,
             &self.phase2_within_8.buckets, &self.phase2_within_9.buckets,
         ].concat()
     }
@@ -625,6 +719,12 @@ pub struct DominoSolver {
     unrotate_move: [[u8; 18]; 3],
     /// Edge and corner permutation of each move.
     turns: [([u8; 12], [u8; 8]); 18],
+    /// The symmetries that keep the U-D axis, and what they turn each move into.
+    symmetries: [(Symmetry, [u8; 18]); SYMMETRIES],
+    /// Every sequence of closing moves, by length.
+    tails: [Vec<Tail>; MAX_TAIL + 1],
+    /// Slice coordinate for each set of positions of the slice edges.
+    slice_of: Vec<u16>,
 }
 
 impl Default for DominoSolver {
@@ -684,17 +784,27 @@ impl DominoSolver {
             let turned = CubeState::new().apply_moves(&[m]);
             (turned.ep, turned.cp)
         });
-        Self { coordinates, near, rotations, unrotate_move, turns }
+        let symmetries = Symmetry::about_ud_axis().map(|s| { let map = s.move_map(); (s, map) });
+        let mut slice_of = vec![0; 1 << 12];
+        for coord in 0..SLICES {
+            let positions = decode_slice_coord(coord).into_iter().enumerate();
+            slice_of[positions.fold(0, |mask, (i, used)| mask | (used as usize) << i)] = coord as u16;
+        }
+        let tails = Tail::all();
+        Self { coordinates, near, rotations, unrotate_move, turns, symmetries, tails, slice_of }
     }
 
-    /// Returns a short (not necessarily optimal) solution, or `None` if the state is unsolvable.
+    /// Returns a solution of at most 20 moves (not necessarily the shortest), or `None` if the
+    /// state is unsolvable. The hardest cubes, about one in 30, are searched on all cores, so which
+    /// solution they get can vary from call to call.
     pub fn solve(&self, cube: &CubeState) -> Option<Vec<Move>> { self.solve_profiled(cube).0 }
 
     pub fn solve_profiled(&self, cube: &CubeState) -> (Option<Vec<Move>>, SolveStats) {
         self.solve_profiled_with_time_limit(cube, None)
     }
 
-    /// As [`Self::solve_profiled`], but gives up once `limit` has elapsed.
+    /// As [`Self::solve_profiled`], but gives up once `limit` has elapsed. Some very symmetric cubes
+    /// take seconds.
     pub fn solve_profiled_with_time_limit(
         &self, cube: &CubeState, limit: Option<Duration>,
     ) -> (Option<Vec<Move>>, SolveStats) {
@@ -707,14 +817,142 @@ impl DominoSolver {
     }
 }
 
-/// A phase-1 result kept for a deeper phase 2 later.
-#[derive(Clone, Copy)]
-struct Saved {
-    path: [u8; Search::MAX_PATH],
-    length: usize,
-    variant: usize,
-    state: Phase2State,
-    bound_sum: usize,
+/// Closing moves that follow phase 2. The first one leaves the phase-2 subgroup, or it would belong
+/// to phase 2.
+///
+/// If `cube p1 p2 tail` is solved, then so is `tail cube p1 p2`: doing the tail *before* the cube
+/// gives an ordinary two-phase problem. That only relabels the pieces of the cube, so what a tail
+/// does to each piece is stored here, packed as indices into the tables of `Relabelling`.
+struct Tail {
+    moves: [u8; MAX_TAIL],
+    flips: [u8; 2],
+    twists: [u8; 2],
+    slice_pieces: [u8; 2],
+}
+
+impl Tail {
+    fn all() -> [Vec<Self>; MAX_TAIL + 1] {
+        let solved = ([0; MAX_TAIL], CubeState::new());
+        let mut shorter = vec![solved];
+        std::array::from_fn(|length| {
+            if length == 0 { return vec![Self::new(solved.0, &solved.1)]; }
+            let next = |moves: &[u8; MAX_TAIL]| {
+                if length == 1 {
+                    PHASE1_LAST[Hint::ANY_AXIS as usize][Search::NO_FACE].as_slice()
+                } else {
+                    PHASE1_NEXT[Hint::ANY_AXIS as usize][moves[length - 2] as usize / 3].as_slice()
+                }
+            };
+            // The longest tails take up most of the space, so none is wasted on spare capacity or
+            // on keeping their cubes.
+            let mut tails = Vec::with_capacity(shorter.iter().map(|(t, _)| next(t).len()).sum());
+            let mut cubes = Vec::new();
+            for (moves, cube) in &shorter {
+                for &m in next(moves) {
+                    let mut moves = *moves;
+                    moves[length - 1] = m;
+                    let cube = cube.apply_moves(&[PHASE1_MOVES[m as usize]]);
+                    tails.push(Self::new(moves, &cube));
+                    if length < MAX_TAIL { cubes.push((moves, cube)); }
+                }
+            }
+            shorter = cubes;
+            tails
+        })
+    }
+
+    fn new(moves: [u8; MAX_TAIL], cube: &CubeState) -> Self {
+        let bits = |set: &dyn Fn(usize) -> bool| {
+            [0, 6].map(|start| (0..6).fold(0, |bits, i| bits | (set(start + i) as u8) << i))
+        };
+        Self {
+            moves,
+            flips: bits(&|piece| cube.eo[piece] == 1),
+            slice_pieces: bits(&|piece| cube.ep[piece] >= 8),
+            twists: [0, 4].map(|start| (0..4).rev().fold(0, |t, i| t * 3 + cube.co[start + i])),
+        }
+    }
+}
+
+/// Finds the phase-1 coordinates of a cube after any tail with a few lookups. Each table covers
+/// half of the pieces.
+struct Relabelling {
+    flip: [[u16; 64]; 2],
+    twist: [[u16; 81]; 2],
+    slice_positions: [[u16; 64]; 2],
+}
+
+impl Relabelling {
+    fn new(cube: &CubeState) -> Self {
+        let solved = CubeState::new();
+        let (mut flip_of, mut position_of) = ([0; 12], [0; 12]);
+        for (i, &piece) in cube.ep.iter().enumerate() {
+            let mut flipped = solved;
+            flipped.eo[i] = 1;
+            flip_of[piece as usize] = flipped.edge_orientation_coord() as u16;
+            position_of[piece as usize] = 1 << i;
+        }
+        let mut twist_of = [[0; 3]; 8];
+        for (i, &piece) in cube.cp.iter().enumerate() {
+            twist_of[piece as usize] = [0, 1, 2].map(|twist| {
+                let mut twisted = solved;
+                twisted.co[i] = (cube.co[i] + twist) % 3;
+                twisted.corner_orientation_coord() as u16
+            });
+        }
+        let combine = |of: &[u16; 12], half: usize, set: usize| {
+            (0..6).filter(|i| set >> i & 1 == 1).fold(0, |all, i| all ^ of[half * 6 + i])
+        };
+        let unchanged = [cube.edge_orientation_coord() as u16, 0];
+        Self {
+            flip: [0, 1].map(|h| std::array::from_fn(|s| unchanged[h] ^ combine(&flip_of, h, s))),
+            slice_positions: [0, 1].map(|h| std::array::from_fn(|s| combine(&position_of, h, s))),
+            twist: [0, 1].map(|h| std::array::from_fn(|t| {
+                (0..4).map(|i| twist_of[h * 4 + i][t / 3usize.pow(i as u32) % 3]).sum()
+            })),
+        }
+    }
+}
+
+/// A part of the deep search for one thread.
+struct Task {
+    max_phase2: usize,
+    tail_length: usize,
+    /// Which of the tails of that length to try.
+    tails: Range<usize>,
+    /// Bit set of first moves to try.
+    first_moves: u32,
+}
+
+/// One of the six equivalent problems.
+struct Variant {
+    index: usize,
+    cube: CubeState,
+    relabelling: Relabelling,
+    /// What each known symmetry of the cube turns each move into.
+    symmetries: Vec<[u8; 18]>,
+}
+
+impl Variant {
+    /// Whether no symmetry of the cube turns these moves into ones that come earlier. If one does,
+    /// searching the others is enough.
+    fn is_first_of_its_kind(&self, moves: &[u8]) -> bool {
+        self.symmetries.iter().all(|map| {
+            let mut image = [0; MAX_TAIL];
+            let image = &mut image[..moves.len()];
+            for (image, &m) in image.iter_mut().zip(moves) { *image = map[m as usize]; }
+            // Turns of opposite faces are only tried in one order.
+            for i in 1..image.len() {
+                let (a, b) = (image[i - 1] / 3, image[i] / 3);
+                if a / 2 == b / 2 && a > b { image.swap(i - 1, i); }
+            }
+            moves <= &*image
+        })
+    }
+
+    fn first_moves(&self) -> u32 {
+        (0..18).filter(|&m| self.is_first_of_its_kind(&[m])).fold(0, |set, m| set | 1 << m)
+    }
 }
 
 struct Search<'a> {
@@ -728,11 +966,18 @@ struct Search<'a> {
     /// Pieces after each move of `path`, valid up to index `replayed`.
     pieces: [([u8; 12], [u8; 8]); Search::MAX_PATH],
     replayed: usize,
-    saved: Vec<Saved>,
-    /// Phase-1 results found so far in each variant.
-    results: [u32; 6],
+    /// Closing moves being tried, of which the first `tail_length` count.
+    tail: [u8; MAX_TAIL],
+    tail_length: usize,
+    max_phase2: usize,
+    max_length: usize,
+    /// Bit set of first moves to try.
+    first_moves: u32,
     best: Option<(Vec<u8>, usize)>,
     stats: SolveStats,
+    /// Set once there is no point in going on: time is up, or another thread has a solution.
+    stopped: bool,
+    found_elsewhere: Option<&'a AtomicBool>,
 }
 
 impl<'a> Search<'a> {
@@ -748,69 +993,224 @@ impl<'a> Search<'a> {
             path: [0; Self::MAX_PATH],
             pieces: [([0; 12], [0; 8]); Self::MAX_PATH],
             replayed: 0,
-            saved: Vec::with_capacity(MAX_SAVED),
-            results: [0; 6],
+            tail: [0; MAX_TAIL],
+            tail_length: 0,
+            max_phase2: 0,
+            max_length: MAX_LENGTH,
+            first_moves: u32::MAX,
             best: None,
             stats: SolveStats::default(),
+            stopped: false,
+            found_elsewhere: None,
         }
     }
 
-    fn best_length(&self) -> usize {
-        self.best.as_ref().map_or(Self::MAX_PATH, |(path, _)| path.len())
+    /// Longest solution still of interest: a shorter one than the best so far.
+    fn longest_useful(&self) -> usize {
+        self.best.as_ref().map_or(self.max_length, |(path, _)| path.len().saturating_sub(1))
     }
 
     fn record(&mut self, length: usize) {
-        self.best = Some((self.path[..length].to_vec(), self.variant));
+        let mut path = Vec::with_capacity(length + self.tail_length);
+        let tail = &self.tail[..self.tail_length];
+        for &m in self.path[..length].iter().chain(tail) { push_move(&mut path, m); }
+        self.best = Some((path, self.variant));
     }
 
-    fn timed_out(&mut self) -> bool {
-        if let Some((start, limit)) = self.deadline {
-            let nodes = self.stats.phase1_nodes + self.stats.phase2_nodes;
-            if nodes % 256 == 1 && start.elapsed() >= limit { self.stats.timed_out = true; }
+    fn should_stop(&mut self) -> bool {
+        let nodes = self.stats.phase1_nodes + self.stats.phase2_nodes;
+        if nodes % 256 == 1 {
+            if self.deadline.is_some_and(|(start, limit)| start.elapsed() >= limit) {
+                self.stats.timed_out = true;
+                self.stopped = true;
+            }
+            if self.found_elsewhere.is_some_and(|found| found.load(Relaxed)) { self.stopped = true; }
         }
-        self.stats.timed_out
+        self.stopped
     }
 
     /// Phase 1 favours one axis, and solving the inverse gives the inverse solution. Searching all
-    /// six combinations side by side finds a short phase 1 much sooner than any one of them.
+    /// six combinations side by side finds a solution much sooner than any one of them.
     fn run(&mut self, cube: &CubeState) {
         let inverse = cube.inverse();
-        let variants: [CubeState; 6] = std::array::from_fn(|v| {
+        let cubes: [CubeState; 6] = std::array::from_fn(|v| {
             self.solver.rotations[v % 3].conjugate(if v < 3 { cube } else { &inverse })
         });
-        let starts = variants.map(|v| (
-            v.edge_orientation_coord() as u16,
-            v.corner_orientation_coord() as u16,
-            v.slice_coord() as u16,
-        ));
+        let mut variants = cubes.iter().enumerate().map(|(index, &cube)| Variant {
+            index, cube, relabelling: Relabelling::new(&cube), symmetries: Vec::new(),
+        }).collect::<Vec<_>>();
 
-        for length in 0..=Self::MAX_PATH - MAX_PHASE2 {
-            if length >= self.best_length() { return; }
-            // Variants that have had more phase-1 results so far tend to have more to come.
-            let mut order = [0, 1, 2, 3, 4, 5];
-            order.sort_by_key(|&v| std::cmp::Reverse(self.results[v]));
-            for v in order {
-                let (flip, twist, slice) = starts[v];
-                self.variant = v;
-                self.phase1_length = length;
-                self.replayed = 0;
-                self.pieces[0] = (variants[v].ep, variants[v].cp);
-                if length <= PHASE1_NEAR {
-                    let key = self.solver.coordinates.phase1_key(flip, twist, slice);
-                    let table = &self.solver.near.phase1;
-                    if table.get(table.slot(key)) > length { continue; }
-                }
-                if self.phase1(flip, twist, slice, length, Self::NO_FACE) { return; }
+        for length in 0..=CHEAP_PHASE1 {
+            if length > self.longest_useful() { return; }
+            self.max_phase2 = if length == 0 { MAX_PHASE2 } else { MAX_PHASE2_AFTER_SHORT };
+            if self.search(&variants, length, 0) { return; }
+        }
+        if self.best.is_some() { return; }
+
+        for max_phase2 in (DEEP_PHASE2..=MAX_PHASE2).rev() {
+            self.max_phase2 = max_phase2;
+            for tail_length in 0..=if max_phase2 == DEEP_PHASE2 { 0 } else { MAX_TAIL } {
+                let length = MAX_LENGTH - max_phase2 - tail_length;
+                if length >= CHEAP_PHASE1 && self.search(&variants, length, tail_length) { return; }
             }
-            if length >= CHEAP_PHASE1 && self.best.is_some() { return; }
-            if length >= REVISIT_DEPTH && self.revisit() { return; }
+        }
+
+        self.find_symmetries(&mut variants);
+        if self.search_deep(&variants) { return; }
+
+        // Only reachable if the tables hide every solution of 20 moves.
+        self.max_phase2 = 18;
+        self.max_length = Self::MAX_PATH;
+        for length in 0..=MAX_LENGTH {
+            if self.search(&variants, length, 0) || self.best.is_some() { return; }
         }
     }
 
+    /// Searches everything that `run` has not, on all available cores.
+    /// Returns true to stop.
+    fn search_deep(&mut self, variants: &[Variant]) -> bool {
+        const TAILS_PER_TASK: usize = 32;
+        let mut tasks = Vec::new();
+        for max_phase2 in (0..=DEEP_PHASE2).rev() {
+            let first = if max_phase2 == DEEP_PHASE2 { 1 } else { 0 };
+            for tail_length in first..=MAX_TAIL {
+                let mut add = |tails, first_moves| tasks.push(Task { max_phase2, tail_length, tails, first_moves });
+                if tail_length == 0 {
+                    for m in 0..18 { add(0..1, 1 << m); }
+                } else {
+                    let count = self.solver.tails[tail_length].len();
+                    for start in (0..count).step_by(TAILS_PER_TASK) {
+                        add(start..count.min(start + TAILS_PER_TASK), u32::MAX);
+                    }
+                }
+            }
+        }
+
+        let (solver, deadline) = (self.solver, self.deadline);
+        let (next, found) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let work = || {
+            let mut search = Search::new(solver, deadline);
+            search.found_elsewhere = Some(&found);
+            while let Some(task) = tasks.get(next.fetch_add(1, Relaxed)) {
+                if search.run_task(variants, task) {
+                    found.store(true, Relaxed);
+                    break;
+                }
+            }
+            (search.best, search.stats)
+        };
+        let threads = if cfg!(target_arch = "wasm32") {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        };
+        let results = std::thread::scope(|scope| {
+            // If a thread cannot be started, the others do its share.
+            let others: Vec<_> = (1..threads)
+                .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+                .collect();
+            let mut results = vec![work()];
+            results.extend(others.into_iter().map(|t| t.join().expect("the search does not panic")));
+            results
+        });
+        for (best, stats) in results {
+            self.stats.phase1_nodes += stats.phase1_nodes;
+            self.stats.phase1_solutions += stats.phase1_solutions;
+            self.stats.phase2_nodes += stats.phase2_nodes;
+            self.stats.timed_out |= stats.timed_out;
+            if best.is_some() { self.best = best; }
+        }
+        if self.best.is_some() { self.stats.timed_out = false; }
+        self.best.is_some() || self.stats.timed_out
+    }
+
+    fn run_task(&mut self, variants: &[Variant], task: &Task) -> bool {
+        self.max_phase2 = task.max_phase2;
+        self.tail_length = task.tail_length;
+        self.phase1_length = MAX_LENGTH - task.max_phase2 - task.tail_length;
+        let tails = &self.solver.tails[task.tail_length][task.tails.clone()];
+        tails.iter().any(|tail| {
+            variants.iter().any(|variant| self.search_from(variant, tail, task.first_moves))
+        })
+    }
+
+    /// Searches each variant with each tail of one length, for phase 1 in exactly `length` moves.
+    /// Returns true to stop.
+    fn search(&mut self, variants: &[Variant], length: usize, tail_length: usize) -> bool {
+        self.phase1_length = length;
+        self.tail_length = tail_length;
+        self.solver.tails[tail_length].iter().any(|tail| {
+            variants.iter().any(|variant| self.search_from(variant, tail, u32::MAX))
+        })
+    }
+
+    /// Searches one variant with one tail, starting with one of `first_moves`.
+    #[inline]
+    fn search_from(&mut self, variant: &Variant, tail: &Tail, first_moves: u32) -> bool {
+        let solver = self.solver;
+        let near = &solver.near;
+        let (length, tail_length) = (self.phase1_length, self.tail_length);
+        let r = &variant.relabelling;
+        let flip = r.flip[0][tail.flips[0] as usize] ^ r.flip[1][tail.flips[1] as usize];
+        let twist = r.twist[0][tail.twists[0] as usize] + r.twist[1][tail.twists[1] as usize];
+        let positions = r.slice_positions[0][tail.slice_pieces[0] as usize]
+            | r.slice_positions[1][tail.slice_pieces[1] as usize];
+        let slice = solver.slice_of[positions as usize];
+
+        if length <= PHASE1_NEAR + 1 {
+            let key = solver.coordinates.phase1_key(flip, twist, slice);
+            let reachable = if length <= PHASE1_NEAR {
+                near.phase1.get(near.phase1.slot(key)).distance() <= length
+            } else {
+                near.phase1_filter.allows(key)
+            };
+            if !reachable { return false; }
+        }
+        if !variant.is_first_of_its_kind(&tail.moves[..tail_length]) { return false; }
+
+        self.variant = variant.index;
+        self.tail = tail.moves;
+        self.first_moves = first_moves;
+        if tail_length == 0 { self.first_moves &= variant.first_moves(); }
+        self.replayed = 0;
+        self.pieces[0] = (variant.cube.ep, variant.cube.cp);
+        if tail_length > 0 {
+            let (mut edges, mut corners) = solver.turns[tail.moves[0] as usize];
+            for &m in &tail.moves[1..tail_length] {
+                let (e, c) = &solver.turns[m as usize];
+                edges = e.map(|i| edges[i as usize]);
+                corners = c.map(|i| corners[i as usize]);
+            }
+            let (e, c) = &mut self.pieces[0];
+            *e = e.map(|piece| edges[piece as usize]);
+            *c = c.map(|piece| corners[piece as usize]);
+        }
+        self.phase1(flip, twist, slice, length, Self::NO_FACE, Hint::FAR)
+    }
+
+    /// The hardest cubes are very symmetric, which makes much of the search repeat itself. Drops
+    /// variants that are symmetric to another one, and notes the symmetries of the others.
+    fn find_symmetries(&self, variants: &mut Vec<Variant>) {
+        let mut distinct: Vec<Variant> = Vec::new();
+        for mut variant in variants.drain(..) {
+            let images = self.solver.symmetries.each_ref().map(|(s, _)| s.conjugate(&variant.cube));
+            if distinct.iter().any(|other| images.contains(&other.cube)) { continue; }
+            variant.symmetries = self.solver.symmetries.iter().zip(&images)
+                .filter(|(_, image)| **image == variant.cube)
+                .map(|((_, move_map), _)| *move_map)
+                .collect();
+            distinct.push(variant);
+        }
+        *variants = distinct;
+    }
+
     /// Searches for exactly `left` more moves into the phase-2 subgroup. Returns true to stop.
-    fn phase1(&mut self, flip: u16, twist: u16, slice: u16, left: usize, last: usize) -> bool {
+    /// `hint` is what the table says about this state, if it was looked up.
+    fn phase1(
+        &mut self, flip: u16, twist: u16, slice: u16, left: usize, last: usize, hint: Hint,
+    ) -> bool {
         self.stats.phase1_nodes += 1;
-        if self.timed_out() { return true; }
+        if self.should_stop() { return true; }
         if left == 0 { return self.finish(); }
 
         let solver = self.solver;
@@ -820,30 +1220,49 @@ impl<'a> Search<'a> {
         let twists = &c.twist_move[twist as usize];
         let slices = &c.slice_move[slice as usize];
 
+        // With no moves to spare, only the way straight to the goal will do.
+        let axis = if hint.distance() == left {
+            hint.axis(c.twist_class[twist as usize][1])
+        } else {
+            Hint::ANY_AXIS
+        };
         // A last move inside the phase-2 subgroup would belong to phase 2.
-        let moves = if left == 1 { PHASE1_LAST[last].as_slice() } else { PHASE1_NEXT[last].as_slice() };
+        let lists = if left == 1 { &PHASE1_LAST } else { &PHASE1_NEXT };
+        let moves = lists[axis as usize % 4][last].as_slice();
 
         let near = left - 1 <= PHASE1_NEAR;
-        let mut distances = [DistanceTable::FAR as u8; 18];
+        let mut hints = [Hint::FAR; 18];
         if near {
             let mut slots = [Slot::default(); 18];
             for (slot, &m) in slots.iter_mut().zip(moves) {
                 let m = m as usize % 18;
                 *slot = table.slot(c.phase1_key(flips[m], twists[m], slices[m]));
             }
-            for (distance, &slot) in distances.iter_mut().zip(&slots[..moves.len()]) {
-                *distance = table.get(slot) as u8;
+            for (hint, &slot) in hints.iter_mut().zip(&slots[..moves.len()]) {
+                *hint = table.get(slot);
+            }
+        }
+
+        // One move further away, only a quick yes or no is available, which still saves a lot.
+        let filtered = left - 1 == PHASE1_NEAR + 1;
+        if filtered {
+            for (hint, &m) in hints.iter_mut().zip(moves) {
+                let m = m as usize % 18;
+                let key = c.phase1_key(flips[m], twists[m], slices[m]);
+                if solver.near.phase1_filter.allows(key) { *hint = Hint::MAYBE_NEAR; }
             }
         }
 
         let depth = self.phase1_length - left;
-        for (&m, &distance) in moves.iter().zip(&distances) {
-            if near && distance as usize > left - 1 { continue; }
+        for (&m, &hint) in moves.iter().zip(&hints) {
+            let distance = hint.distance();
+            if (near || filtered) && distance > left - 1 { continue; }
+            if depth == 0 && self.first_moves >> m & 1 == 0 { continue; }
             // Leaving the subgroup and coming back takes at least 5 moves.
             if distance == 0 && left > 1 && left < 6 { continue; }
             self.set_move(depth, m);
             let m = m as usize;
-            if self.phase1(flips[m], twists[m], slices[m], left - 1, m / 3) { return true; }
+            if self.phase1(flips[m], twists[m], slices[m], left - 1, m / 3, hint) { return true; }
         }
         false
     }
@@ -854,10 +1273,9 @@ impl<'a> Search<'a> {
         self.replayed = self.replayed.min(depth);
     }
 
-    /// Phase 1 is complete: works out the phase-2 state and searches it if it looks promising.
+    /// Phase 1 is complete: works out the phase-2 state and searches it. Returns true to stop.
     fn finish(&mut self) -> bool {
         self.stats.phase1_solutions += 1;
-        self.results[self.variant] += 1;
         let length = self.phase1_length;
         while self.replayed < length {
             let (edges, corners) = &self.solver.turns[self.path[self.replayed] as usize];
@@ -867,28 +1285,21 @@ impl<'a> Search<'a> {
                 (edges.map(|i| e[i as usize]), corners.map(|i| c[i as usize]));
         }
         let (e, c) = &self.pieces[length];
+        let mut position_of = [0; 8];
+        for (i, &piece) in e[..8].iter().enumerate() { position_of[piece as usize] = i as u8; }
+        let [u0, u1, u2, u3, d0, d1, d2, d3] = position_of;
+        let half = |positions| self.solver.coordinates.edge_half[pack_half(positions)];
         let state = Phase2State {
             corners: permutation_rank(c) as u16,
-            edges: permutation_rank::<8>(e[..8].try_into().unwrap()) as u16,
+            edges: [half([u0, u1, u2, u3]), half([d0, d1, d2, d3])],
             slice: permutation_rank(&[e[8] - 8, e[9] - 8, e[10] - 8, e[11] - 8]) as u8,
         };
-        let (corner_bound, edge_bound) = self.solver.coordinates.phase2_bounds(state);
-        let bound_sum = corner_bound + edge_bound;
-        if self.saved.len() < MAX_SAVED {
-            self.saved.push(Saved {
-                path: self.path, length, variant: self.variant, state, bound_sum,
-            });
-        }
-
-        // Nearly solved cubes are searched thoroughly; there is little to search.
-        let budget = if length < CHEAP_PHASE1 { Some(12) } else { phase2_budget(length, bound_sum) };
-        let Some(budget) = budget else { return false };
-        // Only a shorter solution than the best so far is of interest.
-        let Some(room) = self.best_length().checked_sub(length + 1) else { return false };
-        let budget = budget.min(room);
-        for depth in self.phase2_lower_bound(state).max(corner_bound).max(edge_bound)..=budget {
+        let Some(room) = self.longest_useful().checked_sub(length + self.tail_length) else {
+            return false;
+        };
+        for depth in self.phase2_lower_bound(state)..=self.max_phase2.min(room) {
             if self.phase2(state, depth, self.last_face(length), length) {
-                if self.stats.timed_out { return true; }
+                if self.stopped { return true; }
                 self.record(length + depth);
                 return length >= CHEAP_PHASE1;
             }
@@ -900,50 +1311,23 @@ impl<'a> Search<'a> {
         if length == 0 { Self::NO_FACE } else { self.path[length - 1] as usize / 3 }
     }
 
-    /// Searches every saved phase-1 result deeper than before, most promising first.
-    fn revisit(&mut self) -> bool {
-        let mut saved = std::mem::take(&mut self.saved);
-        saved.sort_by_key(|s| s.bound_sum);
-        // Past the revisit depth, take whatever there is, so that every cube gets solved.
-        let (longest, deepest) = if self.phase1_length > REVISIT_DEPTH {
-            (self.phase1_length + MAX_PHASE2, MAX_PHASE2)
-        } else {
-            (USUAL_MAX_LENGTH, 13)
-        };
-        for total in 0..=longest {
-            for s in &saved {
-                if total < s.length || total - s.length > deepest { continue; }
-                let depth = total - s.length;
-                if phase2_budget(s.length, s.bound_sum).is_some_and(|done| depth <= done) { continue; }
-                if depth < s.bound_sum.div_ceil(2) { continue; }
-                self.path = s.path;
-                self.variant = s.variant;
-                self.phase1_length = s.length;
-                if self.phase2(s.state, depth, self.last_face(s.length), s.length) {
-                    if !self.stats.timed_out { self.record(total); }
-                    return true;
-                }
-            }
-        }
-        self.saved = saved;
-        false
-    }
-
     fn phase2_lower_bound(&self, state: Phase2State) -> usize {
         let near = &self.solver.near;
         let key = self.solver.coordinates.phase2_key(state);
         match near.phase2_exact.get(near.phase2_exact.slot(key)) {
-            DistanceTable::FAR => PHASE2_EXACT + 1,
-            distance => distance,
+            Hint::FAR if near.phase2_within_8.contains(near.phase2_within_8.slot(key)) => 8,
+            Hint::FAR if near.phase2_within_9.contains(near.phase2_within_9.slot(key)) => 9,
+            Hint::FAR => PHASE2_NEAR + 1,
+            hint => hint.distance(),
         }
     }
 
-    /// Searches for a solution in exactly `left` more moves, after `depth` so far. Returns true to stop: either `path`
-    /// now ends in the solution, or time ran out.
+    /// Searches for a solution in exactly `left` more moves, after `depth` so far. Returns true to
+    /// stop: either `path` now ends in the solution, or time ran out.
     fn phase2(&mut self, state: Phase2State, left: usize, last: usize, depth: usize) -> bool {
         self.stats.phase2_nodes += 1;
-        if self.timed_out() { return true; }
-        if left == 0 { return state.is_solved(); }
+        if self.should_stop() { return true; }
+        if left == 0 { return state == Phase2State::SOLVED; }
 
         let solver = self.solver;
         let c = &solver.coordinates;
@@ -961,7 +1345,7 @@ impl<'a> Search<'a> {
             PHASE2_NEXT[last].as_slice()
         };
 
-        let mut keep = [false; 10];
+        let mut keep = [left > PHASE2_NEAR; 10];
         if left <= PHASE2_NEAR {
             let states = moves.iter().map(|&i| c.phase2_key(next[i as usize % 10]));
             match left {
@@ -972,14 +1356,9 @@ impl<'a> Search<'a> {
                     let mut slots = [Slot::default(); 10];
                     for (slot, key) in slots.iter_mut().zip(states) { *slot = table.slot(key); }
                     for (keep, &slot) in keep.iter_mut().zip(&slots[..moves.len()]) {
-                        *keep = table.get(slot) <= left;
+                        *keep = table.get(slot).distance() <= left;
                     }
                 }
-            }
-        } else {
-            for (keep, &i) in keep.iter_mut().zip(moves) {
-                let (corner_bound, edge_bound) = c.phase2_bounds(next[i as usize]);
-                *keep = corner_bound.max(edge_bound) <= left;
             }
         }
 
@@ -1005,6 +1384,22 @@ impl<'a> Search<'a> {
     }
 }
 
+/// Appends a move, merging it with an earlier turn of the same face where nothing is in between
+/// except a turn of the opposite face.
+fn push_move(path: &mut Vec<u8>, m: u8) {
+    let face = m / 3;
+    let opposite = path.last().is_some_and(|&last| last / 3 != face && last / 6 == face / 2);
+    let earlier = path.len().checked_sub(1 + opposite as usize);
+    match earlier.filter(|&i| path[i] / 3 == face) {
+        // Moves 0, 1 and 2 of a face are 1, 2 and 3 quarter turns.
+        Some(i) => match (path[i] % 3 + m % 3 + 2) % 4 {
+            0 => { path.remove(i); }
+            quarters => path[i] = face * 3 + quarters - 1,
+        },
+        None => path.push(m),
+    }
+}
+
 /// Turning the same face twice, or opposite faces in the other order, only repeats other paths.
 const fn is_redundant(last: usize, face: usize) -> bool {
     last == face || (last < Search::NO_FACE && last / 2 == face / 2 && last > face)
@@ -1020,7 +1415,8 @@ impl MoveList {
 }
 
 /// The moves worth trying after a turn of each face (or none), as indices into the phase's moves.
-const fn move_lists(phase: u8, first_or_last: bool) -> [MoveList; 7] {
+/// `axis` limits them to one axis, unless it is `ANY_AXIS`.
+const fn move_lists(phase: u8, first_or_last: bool, axis: u8) -> [MoveList; 7] {
     let mut lists = [MoveList::EMPTY; 7];
     let mut last = 0;
     while last < 7 {
@@ -1036,7 +1432,7 @@ const fn move_lists(phase: u8, first_or_last: bool) -> [MoveList; 7] {
             } else {
                 is_redundant(last, face)
             };
-            if !skip {
+            if !skip && (axis == Hint::ANY_AXIS || axis as usize == face / 2) {
                 lists[last].moves[lists[last].count] = i as u8;
                 lists[last].count += 1;
             }
@@ -1047,7 +1443,63 @@ const fn move_lists(phase: u8, first_or_last: bool) -> [MoveList; 7] {
     lists
 }
 
-static PHASE1_NEXT: [MoveList; 7] = move_lists(1, false);
-static PHASE1_LAST: [MoveList; 7] = move_lists(1, true);
-static PHASE2_NEXT: [MoveList; 7] = move_lists(2, false);
-static PHASE2_FIRST: [MoveList; 7] = move_lists(2, true);
+const fn phase1_lists(last: bool) -> [[MoveList; 7]; 4] {
+    [move_lists(1, last, 0), move_lists(1, last, 1), move_lists(1, last, 2), move_lists(1, last, 3)]
+}
+
+/// By axis, then by the face turned before.
+static PHASE1_NEXT: [[MoveList; 7]; 4] = phase1_lists(false);
+static PHASE1_LAST: [[MoveList; 7]; 4] = phase1_lists(true);
+static PHASE2_NEXT: [MoveList; 7] = move_lists(2, false, Hint::ANY_AXIS);
+static PHASE2_FIRST: [MoveList; 7] = move_lists(2, true, Hint::ANY_AXIS);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// States a few random moves from the goal must be found in the tables whichever of their
+    /// equivalent keys the lookup uses. Only the farthest ones may be missing, where a bucket was
+    /// full.
+    #[test]
+    fn near_tables_are_complete() {
+        let data = std::fs::read(TABLE_CACHE_PATH).unwrap();
+        let solver = DominoSolver::new_from_bytes(data);
+        let (c, near) = (&solver.coordinates, &solver.near);
+        let mut x = 0x1234_5678_9ABC_DEF1u64;
+        let mut random = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        for moves in 1..=9 {
+            let tries = 20_000;
+            let mut missing = [0; 2];
+            for _ in 0..tries {
+                let (mut flip, mut twist, mut slice) = (0, 0, SOLVED_SLICE as u16);
+                let mut state = Phase2State::SOLVED;
+                for _ in 0..moves {
+                    let m = random(18);
+                    flip = c.flip_move[flip as usize][m];
+                    twist = c.twist_move[twist as usize][m];
+                    slice = c.slice_move[slice as usize][m];
+                    state = c.phase2_neighbours(state)[random(10)];
+                }
+                let key = c.phase1_key(flip, twist, slice);
+                let found = near.phase1.get(near.phase1.slot(key)).distance() <= moves;
+                missing[0] += (moves <= PHASE1_NEAR && !found) as usize;
+                if moves <= PHASE1_NEAR + 1 { assert!(near.phase1_filter.allows(key)); }
+
+                let key = c.phase2_key(state);
+                let found = match moves {
+                    9 => near.phase2_within_9.contains(near.phase2_within_9.slot(key)),
+                    8 => near.phase2_within_8.contains(near.phase2_within_8.slot(key)),
+                    _ => near.phase2_exact.get(near.phase2_exact.slot(key)).distance() <= moves,
+                };
+                missing[1] += !found as usize;
+            }
+            let allowed = if moves < 7 { 0 } else { tries / 20 };
+            assert!(missing.iter().all(|&m| m <= allowed), "{missing:?} missing at {moves} moves");
+        }
+    }
+}

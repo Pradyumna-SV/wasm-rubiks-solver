@@ -16,6 +16,7 @@ fn scrambled(moves: &str) -> CubeState {
 fn solve_checked(cube: &CubeState) -> Vec<Move> {
     let solution = solver().solve(cube).expect("solvable cube");
     assert!(cube.apply_moves(&solution).is_solved(), "{solution:?} does not solve the cube");
+    assert!(solution.len() <= 20, "{} moves", solution.len());
     solution
 }
 
@@ -97,7 +98,6 @@ fn one_and_two_move_scrambles_are_solved_optimally() {
 fn random_cubes_are_solved_without_redundant_moves() {
     for cube in random_cubes(3000) {
         let solution = solve_checked(&cube);
-        assert!(solution.len() <= 24, "{} moves", solution.len());
         for pair in solution.windows(2) {
             assert_ne!(pair[0] as u8 / 3, pair[1] as u8 / 3, "{solution:?}");
         }
@@ -157,12 +157,34 @@ fn invalid_table_data_is_rejected() {
     assert!(DominoSolver::try_from_bytes(wrong_magic).is_none());
 }
 
-/// Every edge flipped in place: as far from solved as a cube can be, and highly symmetric.
+/// Every edge flipped in place. It needs all 20 moves, and so do most cubes a move or two from it.
 #[test]
-fn superflip_is_solved() {
-    let mut cube = CubeState::new();
-    cube.eo = [1; 12];
-    solve_checked(&cube);
+fn hardest_cubes_are_solved_within_20_moves() {
+    let mut superflip = CubeState::new();
+    superflip.eo = [1; 12];
+    assert_eq!(solve_checked(&superflip).len(), 20);
+    for m in PHASE1_MOVES {
+        solve_checked(&superflip.apply_moves(&[m]));
+        solve_checked(&superflip.apply_moves(&[m, Move::R, Move::U]));
+    }
+}
+
+/// Very symmetric cubes reach the last stages of the search, which run on several threads.
+#[test]
+fn slow_symmetric_cubes_are_solved_or_time_out() {
+    let slow = [
+        "RFLLURDBDBDDBRFUUFRDLLFRBUBRBLLDRUFUDDBFLBFUUFDFRBLLUR",
+        "RBLRULFFFDDBFRBUUBRDLRFLRULFFFRDLRBLBDDBLFBUUDDDLBRUUU",
+        "RBFLURBFLBDUBRFBUDRDURFLRUDBFLLDRRBFFDUFLBFUDLDULBRLUD",
+    ];
+    for facelets in slow {
+        let cube = CubeState::from_facelets(facelets).unwrap();
+        solve_checked(&cube);
+        let limit = Duration::from_millis(20);
+        let (solution, stats) = solver().solve_profiled_with_time_limit(&cube, Some(limit));
+        assert_eq!(solution.is_none(), stats.timed_out);
+        assert!(stats.total_elapsed < Duration::from_secs(1), "{:?}", stats.total_elapsed);
+    }
 }
 
 /// Cubes already in the phase-2 subgroup, or a few moves from it, take unusual search paths.
