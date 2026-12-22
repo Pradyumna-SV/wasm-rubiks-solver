@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 use std::time::Duration;
-use wasm_rubiks_solver::{format_moves, parse_moves, CubeState, DominoSolver, Move, PHASE1_MOVES};
+use wasm_rubiks_solver::{format_moves, parse_moves, CubeState, DominoSolver, Move, PHASE1_MOVES, PHASE2_MOVES};
 
 const TABLES: &[u8] = include_bytes!("../pruning_tables.bin");
 
@@ -95,11 +95,16 @@ fn one_and_two_move_scrambles_are_solved_optimally() {
 
 #[test]
 fn random_cubes_are_solved_without_redundant_moves() {
-    for cube in random_cubes(100) {
+    for cube in random_cubes(3000) {
         let solution = solve_checked(&cube);
         assert!(solution.len() <= 24, "{} moves", solution.len());
         for pair in solution.windows(2) {
             assert_ne!(pair[0] as u8 / 3, pair[1] as u8 / 3, "{solution:?}");
+        }
+        // Nor split around a turn of the opposite face, as in F B F2.
+        for w in solution.windows(3) {
+            let face = |i: usize| w[i] as u8 / 3;
+            assert!(face(0) != face(2) || face(0) / 2 != face(1) / 2, "{solution:?}");
         }
     }
 }
@@ -145,9 +150,34 @@ fn checked_in_tables_are_up_to_date() {
 
 #[test]
 fn invalid_table_data_is_rejected() {
-    assert!(DominoSolver::try_from_bytes(&[]).is_none());
+    assert!(DominoSolver::try_from_bytes(&[][..]).is_none());
     assert!(DominoSolver::try_from_bytes(&TABLES[..TABLES.len() - 1]).is_none());
     let mut wrong_magic = TABLES.to_vec();
     wrong_magic[0] ^= 1;
-    assert!(DominoSolver::try_from_bytes(&wrong_magic).is_none());
+    assert!(DominoSolver::try_from_bytes(wrong_magic).is_none());
+}
+
+/// Every edge flipped in place: as far from solved as a cube can be, and highly symmetric.
+#[test]
+fn superflip_is_solved() {
+    let mut cube = CubeState::new();
+    cube.eo = [1; 12];
+    solve_checked(&cube);
+}
+
+/// Cubes already in the phase-2 subgroup, or a few moves from it, take unusual search paths.
+#[test]
+fn special_cubes_are_solved() {
+    let mut x = 0xBEEFu64;
+    for i in 0..300 {
+        let mut cube = CubeState::new();
+        for step in 0..40 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let choices: &[Move] = if step < 36 + i % 5 { &PHASE2_MOVES } else { &PHASE1_MOVES };
+            cube.apply_move(choices[(x >> 20) as usize % choices.len()]);
+        }
+        solve_checked(&cube);
+    }
 }

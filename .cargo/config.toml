@@ -1,0 +1,4 @@
+# The solver needs little stack. The default of 1 MB would count towards the page's memory.
+[target.wasm32-unknown-unknown]
+# Vector instructions make table lookups much faster, and every browser since 2023 has them.
+rustflags = ["-C", "link-arg=-zstack-size=131072", "-C", "target-feature=+simd128"]

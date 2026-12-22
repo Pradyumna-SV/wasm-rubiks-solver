@@ -95,7 +95,7 @@ function __wbg_get_imports() {
         __wbg___wbindgen_throw_1506f2235d1bdba0: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_now_d4a620968a00fc98: function() {
+        __wbg_now_684e86474cb460af: function() {
             const ret = Date.now();
             return ret;
         },

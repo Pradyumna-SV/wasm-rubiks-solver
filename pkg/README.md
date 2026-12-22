@@ -1,17 +1,23 @@
 # wasm-rubiks-solver
 
-A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves random scrambles in roughly 25–35 ms on average, with solutions averaging about 20.8 moves (typically 19–22, occasionally up to 24). Solutions are short but not guaranteed optimal.
+A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves random scrambles in about 0.4 ms on average (0.6 ms in WebAssembly), with solutions averaging about 21.1 moves (typically 20–22, rarely 23). Solutions are short but not guaranteed optimal.
 
 ---
 
 ## How it works
 
-Uses Herbert Kociemba's 2-phase algorithm: an iterative-deepening search in each phase, pruned with precomputed distance tables. Redundant branches are eliminated via precomputed allowed-moves tables. The WASM build replaces unavailable system timing APIs with `Date.now()`.
+Uses Herbert Kociemba's 2-phase algorithm, with three additions that do most of the work:
+
+- **Exact distances near the goal.** All states within 7 moves of the end of phase 1, and within 9 moves of the end of phase 2, are stored in compact hash tables, reduced by the cube's symmetries. Those last moves are pruned almost perfectly.
+- **Six searches in one.** The cube and its inverse are each searched along three axes, and the shortest phase 1 wins.
+- **Promising results first.** A cheap estimate predicts which phase-1 results have a short finish, and decides how deeply to search each one.
+
+The solver uses about 9.5 MB of tables. The WASM build uses 9.9 MB of memory in total.
 
 **Two initialization modes:**
 
-- **Embedded** — pruning tables (~7.4 MB) are compiled into the binary. Single-file, no network requests at startup.
-- **Dynamic** — tables are passed in as a byte array at runtime via `new WasmSolver(bytes)`. Build without the default `embedded-tables` feature (see below) to get a WASM file of about 45 KB, and serve `pruning_tables.bin` separately.
+- **Embedded** — the tables that are slow to compute (~5 MB) are compiled into the binary. The rest are generated at startup, in about 0.4 s.
+- **Dynamic** — tables are passed in as a byte array at runtime via `new WasmSolver(bytes)`. Build without the default `embedded-tables` feature (see below) to get a WASM file of about 90 KB, and serve `pruning_tables.bin` separately.
 
 ---
 
@@ -22,13 +28,15 @@ Uses Herbert Kociemba's 2-phase algorithm: an iterative-deepening search in each
 | Metric | Result |
 |---|---|
 | Solved | 1000/1000 |
-| Mean solve time | 25 ms |
-| Median / 95th percentile | 19 ms / 46 ms |
-| Slowest solve | 369 ms |
-| Average solution length | 20.77 moves |
-| Maximum solution length | 24 moves |
+| Mean solve time | 0.41 ms |
+| Median / 95th percentile | 0.27 ms / 1.3 ms |
+| Slowest solve | 2.8 ms |
+| Average solution length | 21.12 moves |
+| Maximum solution length | 23 moves |
 
-The WASM build averaged about 30 ms over 300 scrambles in Node 18.
+The WASM build averaged 0.57 ms over 3,000 scrambles in Node 18. A single solve on an idle page takes longer, around 1–2 ms, because the CPU caches are cold.
+
+The WASM build needs a browser with WebAssembly SIMD (Chrome 91, Firefox 89, Safari 16.4 or later).
 
 ---
 

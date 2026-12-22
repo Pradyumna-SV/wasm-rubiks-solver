@@ -118,16 +118,8 @@ fn run_profiled_scramble(label: &str, solver: &DominoSolver, scramble: &[Move]) 
         println!("Solved in {:.2?}.", stats.total_elapsed);
         println!("Moves ({}): {:?}", sol.len(), sol);
         println!(
-            "Profile: p1 depth {:?}, {} p1 sols, {} p1 nodes, {} p1 prunes, p1 {:.2?}; \
-             {} p2 attempts, {} p2 nodes, p2 {:.2?}.",
-            stats.phase1_depth,
-            stats.phase1_solutions,
-            stats.phase1_nodes,
-            stats.phase1_pruned,
-            stats.phase1_elapsed,
-            stats.phase2_attempts,
-            stats.phase2_nodes,
-            stats.phase2_elapsed,
+            "Profile: {} p1 nodes, {} p1 sols, {} p2 nodes.",
+            stats.phase1_nodes, stats.phase1_solutions, stats.phase2_nodes,
         );
         let mut check = cube;
         for &m in &sol {

@@ -1,4 +1,6 @@
-use std::collections::VecDeque;
+mod solver;
+
+#[cfg(target_arch = "wasm32")]
 use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6,6 +8,8 @@ use std::time::Instant;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
+
+pub use solver::{DominoSolver, SolveStats};
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -29,53 +33,6 @@ impl Instant {
         Duration::from_millis(diff)
     }
 }
-
-// ---------- Constants ----------
-
-/// How far past the minimum phase-1 depth to look. Higher is slower but finds shorter solutions.
-const PHASE1_EXTRA_OPTIMIZATION_DEPTH: usize = 1;
-/// Every cube can reach the phase-2 subgroup within 12 moves, and be solved within 18 from there.
-const MAX_PHASE1_DEPTH: usize = 12;
-const MAX_PHASE2_DEPTH: usize = 18;
-
-const EDGE_ORIENTATION_COUNT: usize = 2048;    // 2^11
-const CORNER_ORIENTATION_COUNT: usize = 2187;  // 3^7
-const SLICE_COMBINATION_COUNT: usize = 495;    // C(12,4)
-const CORNER_PERMUTATION_COUNT: usize = 40320; // 8!
-const UD_EDGE_PERMUTATION_COUNT: usize = 40320; // 8!
-const SLICE_EDGE_PERMUTATION_COUNT: usize = 24; // 4!
-const PHASE1_MOVE_COUNT: usize = 18;
-const PHASE2_MOVE_COUNT: usize = 10;
-const PRUNE_UNKNOWN: u8 = u8::MAX;
-
-const TABLE_CACHE_PATH: &str = "pruning_tables.bin";
-/// Bump whenever table layout or semantics change to force regeneration.
-const TABLE_MAGIC: &[u8; 12] = b"RUBIK2PH_V5\0";
-/// Combined Phase-2 edge prune table size: ud (40320) × slice_ep (24).
-const PHASE2_UD_SLICE_EP_SIZE: usize = UD_EDGE_PERMUTATION_COUNT * SLICE_EDGE_PERMUTATION_COUNT;
-/// Combined Phase-2 corner prune table size: cp (40320) × slice_ep (24).
-const PHASE2_CP_SEP_SIZE: usize = CORNER_PERMUTATION_COUNT * SLICE_EDGE_PERMUTATION_COUNT;
-
-/// rank({8,9,10,11}) in C(12,4) — the slice coord value for the solved state.
-const SOLVED_SLICE_COORD: u16 = 494;
-
-/// Face index per move: U=0, D=1, F=2, B=3, L=4, R=5.  axis = face / 2.
-const PHASE1_MOVE_FACES: [u8; PHASE1_MOVE_COUNT] = [
-    0, 0, 0,  // U, U2, U3
-    1, 1, 1,  // D, D2, D3
-    2, 2, 2,  // F, F2, F3
-    3, 3, 3,  // B, B2, B3
-    4, 4, 4,  // L, L2, L3
-    5, 5, 5,  // R, R2, R3
-];
-const PHASE2_MOVE_FACES: [u8; PHASE2_MOVE_COUNT] = [
-    0, 0, 0,  // U, U2, U3
-    1, 1, 1,  // D, D2, D3
-    2,        // F2
-    3,        // B2
-    4,        // L2
-    5,        // R2
-];
 
 // ---------- 1. Move Enum & Arrays ----------
 
@@ -128,13 +85,13 @@ pub fn format_moves(moves: &[Move]) -> String {
     moves.iter().map(|m| m.to_str()).collect::<Vec<_>>().join(" ")
 }
 
-pub const PHASE1_MOVES: [Move; PHASE1_MOVE_COUNT] = [
+pub const PHASE1_MOVES: [Move; 18] = [
     Move::U, Move::U2, Move::U3, Move::D, Move::D2, Move::D3,
     Move::F, Move::F2, Move::F3, Move::B, Move::B2, Move::B3,
     Move::L, Move::L2, Move::L3, Move::R, Move::R2, Move::R3,
 ];
 
-pub const PHASE2_MOVES: [Move; PHASE2_MOVE_COUNT] = [
+pub const PHASE2_MOVES: [Move; 10] = [
     Move::U, Move::U2, Move::U3, Move::D, Move::D2, Move::D3,
     Move::F2, Move::B2, Move::L2, Move::R2,
 ];
@@ -361,6 +318,49 @@ fn identify_piece<const N: usize>(stickers: [usize; N], pieces: &[[usize; N]]) -
     })
 }
 
+/// The face whose colour each sticker has.
+fn pieces_to_facelets(cube: &CubeState) -> [usize; 54] {
+    let mut faces: [usize; 54] = std::array::from_fn(|i| i / 9);
+    for (i, positions) in CORNER_FACELETS.iter().enumerate() {
+        for n in 0..3 {
+            faces[positions[(n + cube.co[i] as usize) % 3]] = CORNER_FACELETS[cube.cp[i] as usize][n] / 9;
+        }
+    }
+    for (i, positions) in EDGE_FACELETS.iter().enumerate() {
+        for n in 0..2 {
+            faces[positions[(n + cube.eo[i] as usize) % 2]] = EDGE_FACELETS[cube.ep[i] as usize][n] / 9;
+        }
+    }
+    faces
+}
+
+/// The inverse of [`pieces_to_facelets`], for stickers known to form real pieces.
+fn facelets_to_pieces(faces: &[usize; 54]) -> CubeState {
+    let mut cube = CubeState::new();
+    for (i, positions) in CORNER_FACELETS.iter().enumerate() {
+        (cube.cp[i], cube.co[i]) =
+            identify_piece(positions.map(|p| faces[p]), &CORNER_FACELETS).expect("a real corner");
+    }
+    for (i, positions) in EDGE_FACELETS.iter().enumerate() {
+        (cube.ep[i], cube.eo[i]) =
+            identify_piece(positions.map(|p| faces[p]), &EDGE_FACELETS).expect("a real edge");
+    }
+    cube
+}
+
+/// Position and outward normal of each sticker, with x right, y up and z towards the viewer.
+fn sticker_geometry(index: usize) -> ([i32; 3], [i32; 3]) {
+    let (row, column) = ((index % 9 / 3) as i32 - 1, (index % 3) as i32 - 1);
+    match index / 9 {
+        0 => ([column, 1, row], [0, 1, 0]),
+        1 => ([1, -row, -column], [1, 0, 0]),
+        2 => ([column, -row, 1], [0, 0, 1]),
+        3 => ([column, -1, -row], [0, -1, 0]),
+        4 => ([-1, -row, column], [-1, 0, 0]),
+        _ => ([-column, -row, -1], [0, 0, -1]),
+    }
+}
+
 fn face_names(faces: &[usize]) -> String {
     faces.iter().map(|&f| FACE_LETTERS[f].to_string()).collect::<Vec<_>>().join("-")
 }
@@ -430,18 +430,7 @@ impl CubeState {
 
     /// The 54 stickers of this cube, in the format [`Self::from_facelets`] reads.
     pub fn to_facelets(&self) -> String {
-        let mut faces: [usize; 54] = std::array::from_fn(|i| i / 9);
-        for (i, positions) in CORNER_FACELETS.iter().enumerate() {
-            for n in 0..3 {
-                faces[positions[(n + self.co[i] as usize) % 3]] = CORNER_FACELETS[self.cp[i] as usize][n] / 9;
-            }
-        }
-        for (i, positions) in EDGE_FACELETS.iter().enumerate() {
-            for n in 0..2 {
-                faces[positions[(n + self.eo[i] as usize) % 2]] = EDGE_FACELETS[self.ep[i] as usize][n] / 9;
-            }
-        }
-        faces.iter().map(|&f| FACE_LETTERS[f]).collect()
+        pieces_to_facelets(self).iter().map(|&f| FACE_LETTERS[f]).collect()
     }
 }
 
@@ -506,504 +495,6 @@ fn decode_permutation<const N: usize>(mut rank: usize) -> [u8; N] {
     perm
 }
 
-// ---------- 4. Move Table Builders ----------
-
-/// `eo_move[eo][mi]` → new EO coord after Phase-1 move mi.
-fn build_eo_move_table() -> Vec<[u16; PHASE1_MOVE_COUNT]> {
-    let mut t = vec![[0u16; PHASE1_MOVE_COUNT]; EDGE_ORIENTATION_COUNT];
-    for (coord, row) in t.iter_mut().enumerate() {
-        let mut base = CubeState::new();
-        base.eo = decode_eo_coord(coord);
-        for (mi, &mv) in PHASE1_MOVES.iter().enumerate() {
-            let mut s = base; s.apply_move(mv);
-            row[mi] = s.edge_orientation_coord() as u16;
-        }
-    }
-    t
-}
-
-/// `co_move[co][mi]` → new CO coord after Phase-1 move mi.
-fn build_co_move_table() -> Vec<[u16; PHASE1_MOVE_COUNT]> {
-    let mut t = vec![[0u16; PHASE1_MOVE_COUNT]; CORNER_ORIENTATION_COUNT];
-    for (coord, row) in t.iter_mut().enumerate() {
-        let mut base = CubeState::new();
-        base.co = decode_co_coord(coord);
-        for (mi, &mv) in PHASE1_MOVES.iter().enumerate() {
-            let mut s = base; s.apply_move(mv);
-            row[mi] = s.corner_orientation_coord() as u16;
-        }
-    }
-    t
-}
-
-/// `slice_move[slice][mi]` → new slice coord after Phase-1 move mi.
-fn build_slice_move_table() -> Vec<[u16; PHASE1_MOVE_COUNT]> {
-    let mut t = vec![[0u16; PHASE1_MOVE_COUNT]; SLICE_COMBINATION_COUNT];
-    for (coord, row) in t.iter_mut().enumerate() {
-        let is_slice = decode_slice_coord(coord);
-        let mut base = CubeState::new();
-        let (mut sv, mut uv) = (8u8, 0u8);
-        for (i, &slice_flag) in is_slice.iter().enumerate() {
-            if slice_flag { base.ep[i] = sv; sv += 1; }
-            else           { base.ep[i] = uv; uv += 1; }
-        }
-        for (mi, &mv) in PHASE1_MOVES.iter().enumerate() {
-            let mut s = base; s.apply_move(mv);
-            row[mi] = s.slice_coord() as u16;
-        }
-    }
-    t
-}
-
-/// `cp_move[cp][mi]` → new corner-perm coord after Phase-2 move mi.
-fn build_cp_move_table() -> Vec<[u32; PHASE2_MOVE_COUNT]> {
-    let mut t = vec![[0u32; PHASE2_MOVE_COUNT]; CORNER_PERMUTATION_COUNT];
-    for (coord, row) in t.iter_mut().enumerate() {
-        let mut base = CubeState::new();
-        base.cp = decode_permutation::<8>(coord);
-        for (mi, &mv) in PHASE2_MOVES.iter().enumerate() {
-            let mut s = base; s.apply_move(mv);
-            row[mi] = s.corner_permutation_coord() as u32;
-        }
-    }
-    t
-}
-
-/// `ud_edge_move[ud][mi]` → new UD-edge-perm coord after Phase-2 move mi.
-fn build_ud_edge_move_table() -> Vec<[u32; PHASE2_MOVE_COUNT]> {
-    let mut t = vec![[0u32; PHASE2_MOVE_COUNT]; UD_EDGE_PERMUTATION_COUNT];
-    for (coord, row) in t.iter_mut().enumerate() {
-        let mut base = CubeState::new();
-        let ep8 = decode_permutation::<8>(coord);
-        base.ep[..8].copy_from_slice(&ep8);
-        // ep[8..12] = [8,9,10,11] from new() — valid domino slice layer
-        for (mi, &mv) in PHASE2_MOVES.iter().enumerate() {
-            let mut s = base; s.apply_move(mv);
-            row[mi] = s.ud_edge_permutation_coord() as u32;
-        }
-    }
-    t
-}
-
-/// `slice_ep_move[sep][mi]` → new slice-edge-perm coord after Phase-2 move mi.
-fn build_slice_ep_move_table() -> Vec<[u8; PHASE2_MOVE_COUNT]> {
-    let mut t = vec![[0u8; PHASE2_MOVE_COUNT]; SLICE_EDGE_PERMUTATION_COUNT];
-    for (coord, row) in t.iter_mut().enumerate() {
-        let mut base = CubeState::new();
-        let ep4 = decode_permutation::<4>(coord);
-        for (i, &val) in ep4.iter().enumerate() { base.ep[8 + i] = 8 + val; }
-        for (mi, &mv) in PHASE2_MOVES.iter().enumerate() {
-            let mut s = base; s.apply_move(mv);
-            row[mi] = s.slice_edge_permutation_coord() as u8;
-        }
-    }
-    t
-}
-
-// ---------- 5. Solver ----------
-
-#[derive(Clone, Copy)]
-struct AllowedMovesP1 {
-    moves: [u8; 18],
-    len: usize,
-}
-
-#[derive(Clone, Copy)]
-struct AllowedMovesP2 {
-    moves: [u8; 10],
-    len: usize,
-}
-
-fn build_allowed_next_moves_p1() -> [AllowedMovesP1; 19] {
-    let mut table = [AllowedMovesP1 { moves: [0; 18], len: 0 }; 19];
-    for last_move in 0..=18 {
-        let mut allowed = Vec::new();
-        for (next_move, &nf) in PHASE1_MOVE_FACES.iter().enumerate() {
-            let mut redundant = false;
-            if last_move < 18 {
-                let lf = PHASE1_MOVE_FACES[last_move] as usize;
-                let nf = nf as usize;
-                if lf == nf || (lf / 2 == nf / 2 && lf > nf) {
-                    redundant = true;
-                }
-            }
-            if !redundant {
-                allowed.push(next_move as u8);
-            }
-        }
-        let mut moves = [0u8; 18];
-        for (i, &m) in allowed.iter().enumerate() {
-            moves[i] = m;
-        }
-        table[last_move] = AllowedMovesP1 { moves, len: allowed.len() };
-    }
-    table
-}
-
-fn build_allowed_next_moves_p2() -> [AllowedMovesP2; 11] {
-    let mut table = [AllowedMovesP2 { moves: [0; 10], len: 0 }; 11];
-    for last_move in 0..=10 {
-        let mut allowed = Vec::new();
-        for (next_move, &nf) in PHASE2_MOVE_FACES.iter().enumerate() {
-            let mut redundant = false;
-            if last_move < 10 {
-                let lf = PHASE2_MOVE_FACES[last_move] as usize;
-                let nf = nf as usize;
-                if lf == nf || (lf / 2 == nf / 2 && lf > nf) {
-                    redundant = true;
-                }
-            }
-            if !redundant {
-                allowed.push(next_move as u8);
-            }
-        }
-        let mut moves = [0u8; 10];
-        for (i, &m) in allowed.iter().enumerate() {
-            moves[i] = m;
-        }
-        table[last_move] = AllowedMovesP2 { moves, len: allowed.len() };
-    }
-    table
-}
-
-/// A phase-1 solution and the phase-2 coordinates it leads to.
-struct Phase1Candidate {
-    moves: Vec<Move>,
-    cp: u32,
-    ud: u32,
-    sep: u8,
-    /// Lower bound on the total solution length through this candidate.
-    estimate: usize,
-}
-
-pub struct DominoSolver {
-    // Pruning tables (heuristics)
-    phase1_eo_slice_prune:  Vec<u8>,
-    phase1_co_slice_prune:  Vec<u8>,
-    phase2_ud_slice_ep_prune: Vec<u8>,
-    /// Joint (cp × slice_ep) prune table — ~945 KB, replaces scalar corner prune.
-    phase2_cp_sep_prune:      Vec<u8>,
-    // Coordinate move tables – Phase 1 (all 18 moves)
-    eo_move:    Vec<[u16; PHASE1_MOVE_COUNT]>,
-    co_move:    Vec<[u16; PHASE1_MOVE_COUNT]>,
-    slice_move: Vec<[u16; PHASE1_MOVE_COUNT]>,
-    // Coordinate move tables – Phase 2 (10 restricted moves)
-    cp_move:       Vec<[u32; PHASE2_MOVE_COUNT]>,
-    ud_edge_move:  Vec<[u32; PHASE2_MOVE_COUNT]>,
-    slice_ep_move: Vec<[u8;  PHASE2_MOVE_COUNT]>,
-
-    // Precomputed allowed moves
-    allowed_next_moves_p1: [AllowedMovesP1; 19],
-    allowed_next_moves_p2: [AllowedMovesP2; 11],
-}
-
-
-
-#[derive(Debug, Default)]
-pub struct SolveStats {
-    pub phase1_depth: Option<usize>,
-    pub phase1_solutions: usize,
-    pub phase1_nodes: u64,
-    pub phase1_pruned: u64,
-    pub phase1_elapsed: Duration,
-    pub phase2_attempts: usize,
-    pub phase2_nodes: u64,
-    pub phase2_elapsed: Duration,
-    pub total_elapsed: Duration,
-    pub timed_out: bool,
-}
-
-impl Default for DominoSolver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DominoSolver {
-    /// Loads the tables from `pruning_tables.bin` in the working directory,
-    /// or generates them and writes that file if it is missing or stale.
-    pub fn new() -> Self {
-        if let Some(solver) = std::fs::read(TABLE_CACHE_PATH)
-            .ok()
-            .and_then(|data| Self::try_from_bytes(&data))
-        {
-            return solver;
-        }
-        let solver = Self::generate();
-        if let Err(e) = std::fs::write(TABLE_CACHE_PATH, solver.to_bytes()) {
-            eprintln!("Warning: failed to save {TABLE_CACHE_PATH}: {e}");
-        }
-        solver
-    }
-
-    /// Builds every table from scratch, without touching the disk.
-    pub fn generate() -> Self {
-        let eo_move       = build_eo_move_table();
-        let co_move       = build_co_move_table();
-        let slice_move    = build_slice_move_table();
-        let cp_move       = build_cp_move_table();
-        let ud_edge_move  = build_ud_edge_move_table();
-        let slice_ep_move = build_slice_ep_move_table();
-        let solved_slice = SOLVED_SLICE_COORD as usize;
-        Self {
-            phase1_eo_slice_prune:    build_prune_table(&eo_move, &slice_move, solved_slice),
-            phase1_co_slice_prune:    build_prune_table(&co_move, &slice_move, solved_slice),
-            phase2_ud_slice_ep_prune: build_prune_table(&ud_edge_move, &slice_ep_move, 0),
-            phase2_cp_sep_prune:      build_prune_table(&cp_move, &slice_ep_move, 0),
-            eo_move, co_move, slice_move, cp_move, ud_edge_move, slice_ep_move,
-            allowed_next_moves_p1: build_allowed_next_moves_p1(),
-            allowed_next_moves_p2: build_allowed_next_moves_p2(),
-        }
-    }
-
-    /// Like [`Self::try_from_bytes`], but panics if the data is invalid.
-    pub fn new_from_bytes(data: &[u8]) -> Self {
-        Self::try_from_bytes(data).expect("invalid table data: signature or size mismatch")
-    }
-
-    // ---- Table (de)serialization ----
-
-    /// Loads tables produced by [`Self::to_bytes`]. Returns `None` on a signature or size mismatch.
-    pub fn try_from_bytes(data: &[u8]) -> Option<Self> {
-        let prune_sz = EDGE_ORIENTATION_COUNT * SLICE_COMBINATION_COUNT
-            + CORNER_ORIENTATION_COUNT * SLICE_COMBINATION_COUNT
-            + PHASE2_UD_SLICE_EP_SIZE
-            + PHASE2_CP_SEP_SIZE;
-        let move_sz =
-            EDGE_ORIENTATION_COUNT   * PHASE1_MOVE_COUNT * 2
-            + CORNER_ORIENTATION_COUNT * PHASE1_MOVE_COUNT * 2
-            + SLICE_COMBINATION_COUNT  * PHASE1_MOVE_COUNT * 2
-            + CORNER_PERMUTATION_COUNT * PHASE2_MOVE_COUNT * 4
-            + UD_EDGE_PERMUTATION_COUNT * PHASE2_MOVE_COUNT * 4
-            + SLICE_EDGE_PERMUTATION_COUNT * PHASE2_MOVE_COUNT;
-        let expected = TABLE_MAGIC.len() + prune_sz + move_sz;
-
-        if data.len() != expected || &data[..TABLE_MAGIC.len()] != TABLE_MAGIC {
-            return None;
-        }
-
-        let mut off = TABLE_MAGIC.len();
-
-        let mut read_prune = |n: usize| {
-            let table = data[off..off + n].to_vec();
-            off += n;
-            table
-        };
-        let phase1_eo_slice_prune = read_prune(EDGE_ORIENTATION_COUNT * SLICE_COMBINATION_COUNT);
-        let phase1_co_slice_prune = read_prune(CORNER_ORIENTATION_COUNT * SLICE_COMBINATION_COUNT);
-        let phase2_ud_slice_ep_prune = read_prune(PHASE2_UD_SLICE_EP_SIZE);
-        let phase2_cp_sep_prune = read_prune(PHASE2_CP_SEP_SIZE);
-
-        // Struct fields are evaluated in the order written, which is the file order.
-        Some(Self {
-            phase1_eo_slice_prune,
-            phase1_co_slice_prune,
-            phase2_ud_slice_ep_prune,
-            phase2_cp_sep_prune,
-            eo_move:      read_u16_table(data, &mut off, EDGE_ORIENTATION_COUNT),
-            co_move:      read_u16_table(data, &mut off, CORNER_ORIENTATION_COUNT),
-            slice_move:   read_u16_table(data, &mut off, SLICE_COMBINATION_COUNT),
-            cp_move:      read_u32_table(data, &mut off, CORNER_PERMUTATION_COUNT),
-            ud_edge_move: read_u32_table(data, &mut off, UD_EDGE_PERMUTATION_COUNT),
-            slice_ep_move: data[off..]
-                .chunks_exact(PHASE2_MOVE_COUNT)
-                .map(|row| row.try_into().unwrap())
-                .collect(),
-            allowed_next_moves_p1: build_allowed_next_moves_p1(),
-            allowed_next_moves_p2: build_allowed_next_moves_p2(),
-        })
-    }
-
-    /// Serializes the tables in the format of `pruning_tables.bin`.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut data = Vec::new();
-        data.extend_from_slice(TABLE_MAGIC);
-        data.extend_from_slice(&self.phase1_eo_slice_prune);
-        data.extend_from_slice(&self.phase1_co_slice_prune);
-        data.extend_from_slice(&self.phase2_ud_slice_ep_prune);
-        data.extend_from_slice(&self.phase2_cp_sep_prune);
-        write_u16_table(&mut data, &self.eo_move);
-        write_u16_table(&mut data, &self.co_move);
-        write_u16_table(&mut data, &self.slice_move);
-        write_u32_table(&mut data, &self.cp_move);
-        write_u32_table(&mut data, &self.ud_edge_move);
-        for row in &self.slice_ep_move { data.extend_from_slice(row); }
-        data
-    }
-
-    // ---- Heuristics (coord-based, no CubeState) ----
-
-    #[inline]
-    fn phase1_heuristic(&self, eo: u16, co: u16, slice: u16) -> usize {
-        let eo_d = self.phase1_eo_slice_prune[eo as usize * SLICE_COMBINATION_COUNT + slice as usize];
-        let co_d = self.phase1_co_slice_prune[co as usize * SLICE_COMBINATION_COUNT + slice as usize];
-        eo_d.max(co_d) as usize
-    }
-
-    #[inline]
-    fn phase2_heuristic(&self, cp: u32, ud: u32, sep: u8) -> usize {
-        let edge_h  = self.phase2_ud_slice_ep_prune[
-            ud as usize * SLICE_EDGE_PERMUTATION_COUNT + sep as usize];
-        let corner_h = self.phase2_cp_sep_prune[
-            cp as usize * SLICE_EDGE_PERMUTATION_COUNT + sep as usize];
-        edge_h.max(corner_h) as usize
-    }
-
-    // ---- Public solve API ----
-
-    /// Returns a short (not necessarily optimal) solution, or `None` if the state is unsolvable.
-    pub fn solve(&self, s: &CubeState) -> Option<Vec<Move>> { self.solve_profiled(s).0 }
-
-    pub fn solve_profiled(&self, s: &CubeState) -> (Option<Vec<Move>>, SolveStats) {
-        self.solve_profiled_with_time_limit(s, None)
-    }
-
-    /// As [`Self::solve_profiled`], but gives up once `limit` has elapsed. The first solution
-    /// found is already the best this search can produce, so a timeout yields `None`.
-    pub fn solve_profiled_with_time_limit(
-        &self, start: &CubeState, limit: Option<Duration>,
-    ) -> (Option<Vec<Move>>, SolveStats) {
-        let t0 = Instant::now();
-        let mut stats = SolveStats::default();
-        if !start.is_solvable() { return (None, stats); }
-
-        let candidates = self.phase1_candidates(start, &mut stats, t0, limit);
-        stats.phase1_elapsed = t0.elapsed();
-        let solution = self.finish_shortest(&candidates, &mut stats, t0, limit);
-        stats.total_elapsed = t0.elapsed();
-        stats.phase2_elapsed = stats.total_elapsed.saturating_sub(stats.phase1_elapsed);
-        (solution, stats)
-    }
-
-    /// Every way into the phase-2 subgroup at the minimum phase-1 depth, plus
-    /// `PHASE1_EXTRA_OPTIMIZATION_DEPTH` levels, most promising first.
-    fn phase1_candidates(
-        &self, start: &CubeState, stats: &mut SolveStats, t0: Instant, limit: Option<Duration>,
-    ) -> Vec<Phase1Candidate> {
-        let eo    = start.edge_orientation_coord() as u16;
-        let co    = start.corner_orientation_coord() as u16;
-        let slice = start.slice_coord() as u16;
-
-        let mut sols: Vec<Vec<usize>> = Vec::new();
-        let mut deepest = MAX_PHASE1_DEPTH;
-        let mut depth = 0;
-        while depth <= deepest && !stats.timed_out {
-            self.search_phase1(
-                eo, co, slice, depth, 0, &mut Vec::new(), &mut sols, stats, t0, limit, 18,
-            );
-            if stats.phase1_depth.is_none() && !sols.is_empty() {
-                stats.phase1_depth = Some(depth);
-                deepest = (depth + PHASE1_EXTRA_OPTIMIZATION_DEPTH).min(MAX_PHASE1_DEPTH);
-            }
-            depth += 1;
-        }
-        stats.phase1_solutions = sols.len();
-
-        let mut candidates: Vec<Phase1Candidate> = sols.into_iter().map(|path| {
-            let moves: Vec<Move> = path.iter().map(|&i| PHASE1_MOVES[i]).collect();
-            let domino = start.apply_moves(&moves);
-            let cp  = domino.corner_permutation_coord() as u32;
-            let ud  = domino.ud_edge_permutation_coord() as u32;
-            let sep = domino.slice_edge_permutation_coord() as u8;
-            let estimate = moves.len() + self.phase2_heuristic(cp, ud, sep);
-            Phase1Candidate { moves, cp, ud, sep, estimate }
-        }).collect();
-        candidates.sort_by_key(|c| c.estimate);
-        candidates
-    }
-
-    /// Tries each total length in turn across all candidates, so no candidate is ever
-    /// searched deeper than the length of the solution that is returned.
-    fn finish_shortest(
-        &self, candidates: &[Phase1Candidate],
-        stats: &mut SolveStats, t0: Instant, limit: Option<Duration>,
-    ) -> Option<Vec<Move>> {
-        let shortest = candidates.first()?.estimate;
-        for total in shortest..=MAX_PHASE1_DEPTH + MAX_PHASE2_DEPTH {
-            for c in candidates.iter().take_while(|c| c.estimate <= total) {
-                let depth = total - c.moves.len();
-                if depth > MAX_PHASE2_DEPTH { continue; }
-                stats.phase2_attempts += 1;
-                let mut path = Vec::new();
-                if self.do_phase2(c.cp, c.ud, c.sep, depth, 0, &mut path, stats, t0, limit, 10) {
-                    let mut solution = c.moves.clone();
-                    solution.extend(path.iter().map(|&i| PHASE2_MOVES[i]));
-                    return Some(solution);
-                }
-                if stats.timed_out { return None; }
-            }
-        }
-        None
-    }
-
-    // ---- Phase 1 IDA* — operates purely on (eo, co, slice) coordinates ----
-
-    #[allow(clippy::too_many_arguments)]
-    fn search_phase1(
-        &self, eo: u16, co: u16, slice: u16,
-        max_d: usize, d: usize,
-        path: &mut Vec<usize>, sols: &mut Vec<Vec<usize>>,
-        stats: &mut SolveStats, t0: Instant, limit: Option<Duration>,
-        last_move: usize,
-    ) {
-        stats.phase1_nodes += 1;
-        if should_stop_search(stats, t0, limit) { return; }
-
-        let h = self.phase1_heuristic(eo, co, slice);
-        if d + h > max_d { stats.phase1_pruned += 1; return; }
-
-        if d == max_d {
-            // The heuristic is 0 here, which only happens inside the phase-2 subgroup.
-            // Skip paths ending in a phase-2 move: a shorter path was already there,
-            // and phase 2 covers the extra move.
-            let ends_in_phase2_move = d > 0 && (last_move < 6 || last_move % 3 == 1);
-            if !ends_in_phase2_move { sols.push(path.clone()); }
-            return;
-        }
-
-        let allowed = &self.allowed_next_moves_p1[last_move];
-        for &mi in &allowed.moves[..allowed.len] {
-            let mi = mi as usize;
-            if stats.timed_out { return; }
-            let neo   = self.eo_move[eo as usize][mi];
-            let nco   = self.co_move[co as usize][mi];
-            let nsl   = self.slice_move[slice as usize][mi];
-            path.push(mi);
-            self.search_phase1(neo, nco, nsl, max_d, d + 1, path, sols, stats, t0, limit, mi);
-            path.pop();
-        }
-    }
-
-    // ---- Phase 2 IDA* — operates purely on (cp, ud, sep) coordinates ----
-
-    #[allow(clippy::too_many_arguments)]
-    fn do_phase2(
-        &self, cp: u32, ud: u32, sep: u8,
-        max_d: usize, d: usize,
-        path: &mut Vec<usize>, stats: &mut SolveStats, t0: Instant, limit: Option<Duration>,
-        last_move: usize,
-    ) -> bool {
-        stats.phase2_nodes += 1;
-        if should_stop_search(stats, t0, limit) { return false; }
-        let h = self.phase2_heuristic(cp, ud, sep);
-        if d + h > max_d { return false; }
-        if d == max_d { return cp == 0 && ud == 0 && sep == 0; }
-
-        let allowed = &self.allowed_next_moves_p2[last_move];
-        for &mi in &allowed.moves[..allowed.len] {
-            let mi = mi as usize;
-            if stats.timed_out { return false; }
-            let ncp  = self.cp_move[cp as usize][mi];
-            let nud  = self.ud_edge_move[ud as usize][mi];
-            let nsep = self.slice_ep_move[sep as usize][mi];
-            path.push(mi);
-            if self.do_phase2(ncp, nud, nsep, max_d, d + 1, path, stats, t0, limit, mi) { return true; }
-            path.pop();
-        }
-        false
-    }
-}
-
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub struct WasmSolver {
@@ -1011,14 +502,19 @@ pub struct WasmSolver {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn from_tables(data: impl Into<std::borrow::Cow<'static, [u8]>>) -> Result<WasmSolver, String> {
+    DominoSolver::try_from_bytes(data)
+        .map(|solver| WasmSolver { solver })
+        .ok_or_else(|| "Failed to load tables from bytes: signature or size mismatch".to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 impl WasmSolver {
     /// Create a new solver instance by loading precomputed pruning tables from the provided byte slice.
     #[wasm_bindgen(constructor)]
-    pub fn new_with_bytes(data: &[u8]) -> Result<WasmSolver, String> {
-        DominoSolver::try_from_bytes(data)
-            .map(|solver| WasmSolver { solver })
-            .ok_or_else(|| "Failed to load tables from bytes: signature or size mismatch".to_string())
+    pub fn new_with_bytes(data: Vec<u8>) -> Result<WasmSolver, String> {
+        from_tables(data)
     }
 
     /// Solve a scramble given as a space-separated string (e.g. "R U R' F2").
@@ -1044,71 +540,11 @@ impl WasmSolver {
 impl WasmSolver {
     /// Create a new solver instance with embedded tables (compiled into the WASM binary).
     pub fn new_embedded() -> Result<WasmSolver, String> {
-        Self::new_with_bytes(include_bytes!("../pruning_tables.bin"))
+        from_tables(&include_bytes!("../pruning_tables.bin")[..])
     }
 }
 
-// ---------- 6. Table I/O helpers ----------
-
-fn write_u16_table<const N: usize>(buf: &mut Vec<u8>, t: &[[u16; N]]) {
-    for row in t { for &v in row { buf.extend_from_slice(&v.to_le_bytes()); } }
-}
-fn write_u32_table<const N: usize>(buf: &mut Vec<u8>, t: &[[u32; N]]) {
-    for row in t { for &v in row { buf.extend_from_slice(&v.to_le_bytes()); } }
-}
-fn read_u16_table<const K: usize>(data: &[u8], off: &mut usize, rows: usize) -> Vec<[u16; K]> {
-    let mut t = vec![[0u16; K]; rows];
-    for row in &mut t {
-        for v in row.iter_mut() {
-            *v = u16::from_le_bytes(data[*off..*off+2].try_into().unwrap());
-            *off += 2;
-        }
-    }
-    t
-}
-fn read_u32_table<const K: usize>(data: &[u8], off: &mut usize, rows: usize) -> Vec<[u32; K]> {
-    let mut t = vec![[0u32; K]; rows];
-    for row in &mut t {
-        for v in row.iter_mut() {
-            *v = u32::from_le_bytes(data[*off..*off+4].try_into().unwrap());
-            *off += 4;
-        }
-    }
-    t
-}
-
-// ---------- 7. Pruning-table BFS ----------
-
-/// Exact distance to the goal `(0, goal_b)` for every pair of coordinates, by BFS over
-/// their move tables. The entry for `(a, b)` is at `a * b_move.len() + b`.
-fn build_prune_table<A, B, const M: usize>(
-    a_move: &[[A; M]], b_move: &[[B; M]], goal_b: usize,
-) -> Vec<u8>
-where
-    A: Copy + TryInto<usize>,
-    B: Copy + TryInto<usize>,
-{
-    fn index<T: TryInto<usize>>(v: T) -> usize {
-        v.try_into().ok().expect("coordinate fits in usize")
-    }
-    let width = b_move.len();
-    let mut table = vec![PRUNE_UNKNOWN; a_move.len() * width];
-    let mut queue = VecDeque::from([goal_b]);
-    table[goal_b] = 0;
-    while let Some(key) = queue.pop_front() {
-        let (a, b) = (key / width, key % width);
-        for (&na, &nb) in a_move[a].iter().zip(&b_move[b]) {
-            let next = index(na) * width + index(nb);
-            if table[next] == PRUNE_UNKNOWN {
-                table[next] = table[key] + 1;
-                queue.push_back(next);
-            }
-        }
-    }
-    table
-}
-
-// ---------- 8. Utilities ----------
+// ---------- 4. Utilities ----------
 
 fn permutation_rank<const N: usize>(perm: &[u8; N]) -> usize {
     let mut rank = 0;
@@ -1130,16 +566,7 @@ fn binomial(n: usize, k: usize) -> usize {
 }
 
 
-fn should_stop_search(stats: &mut SolveStats, t0: Instant, limit: Option<Duration>) -> bool {
-    if stats.timed_out { return true; }
-    if let Some(lim) = limit {
-        let nodes = stats.phase1_nodes + stats.phase2_nodes;
-        if nodes.is_multiple_of(4096) && t0.elapsed() >= lim { stats.timed_out = true; return true; }
-    }
-    false
-}
-
-// ---------- 9. BASE_MOVES ----------
+// ---------- 5. BASE_MOVES ----------
 // Index map: Edges: UF,UR,UB,UL,DF,DR,DB,DL,FR,FL,BR,BL
 //            Corners: URF,UFL,ULB,UBR,DFR,DFL,DBL,DBR
 

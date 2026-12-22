@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Solving is about 60 times faster natively and 50 times faster in WebAssembly. Solutions average 21.1 moves instead of 20.8, and the longest seen in testing is 23 instead of 24.
+- The WASM build uses 9.9 MB of memory instead of 16.2 MB, and starts in about 0.4 s.
+- The WASM build needs a browser with WebAssembly SIMD (Chrome 91, Firefox 89, Safari 16.4 or later).
+
+### Changed (breaking)
+- `pruning_tables.bin` has a new format. Files from earlier versions are not accepted.
+- `DominoSolver::try_from_bytes` and `new_from_bytes` take owned or `'static` data.
+- `SolveStats` has fewer fields.
+
 ## 0.2.0
 
 **Upgrade from 0.1.0: most of its solutions do not solve a real cube.**
