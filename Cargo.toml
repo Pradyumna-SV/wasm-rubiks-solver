@@ -2,7 +2,7 @@
 name = "wasm-rubiks-solver"
 version = "0.1.0"
 edition = "2021"
-description = "A hyper-fast, symmetry-reduced 2-Phase Rubik's Cube Solver in Rust, optimized for both native and WebAssembly."
+description = "A fast 2-Phase Rubik's Cube Solver in Rust, optimized for both native and WebAssembly."
 license = "MIT"
 
 [lib]
@@ -13,6 +13,11 @@ crate-type = ["cdylib", "rlib"]
 name = "solver"
 path = "src/main.rs"
 
+[features]
+default = ["embedded-tables"]
+# Compile pruning_tables.bin into the WASM binary (adds about 7.4 MB).
+embedded-tables = []
+
 [dependencies]
 rayon = "1"
 wasm-bindgen = "0.2"
@@ -21,3 +26,7 @@ wasm-bindgen = "0.2"
 opt-level = 3
 codegen-units = 1
 lto = "thin"
+
+# The table and search tests are very slow unoptimized.
+[profile.test]
+opt-level = 2

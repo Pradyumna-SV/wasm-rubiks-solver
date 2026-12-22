@@ -272,7 +272,7 @@
     <div class="container">
         <div class="header">
             <h1>Rubik's Cube WASM Solver</h1>
-            <p>Symmetry-reduced 2-phase engine running in WebAssembly</p>
+            <p>2-phase engine running in WebAssembly</p>
         </div>
 
         <div class="card">
@@ -323,9 +323,6 @@
 
     <!-- WASM loading scripts -->
     <script type="module">
-        import init, { WasmSolver } from './pkg/wasm_rubiks_solver.js';
-
-        let solver = null;
         const statusBadge = document.getElementById('statusBadge');
         const statusText = document.getElementById('statusText');
         const scrambleInput = document.getElementById('scrambleInput');
@@ -360,34 +357,56 @@
             return scramble.join(' ');
         }
 
-        async function start() {
-            try {
-                // Initialize WASM module loader
-                await init();
-                
-                statusText.innerText = "Initializing Solver Tables...";
-                
-                // Yield to browser UI thread to render progress before heavy include_bytes! init
-                await new Promise(resolve => setTimeout(resolve, 50));
-                
-                const t0 = performance.now();
-                solver = WasmSolver.new_embedded();
-                const initTime = performance.now() - t0;
-                
-                statusBadge.classList.add('loaded');
-                statusText.innerText = `Ready (Loaded in ${initTime.toFixed(0)}ms)`;
-                
-                // Enable UI elements
-                scrambleInput.disabled = false;
-                solveBtn.disabled = false;
-                randomBtn.disabled = false;
-            } catch (err) {
-                console.error("WASM Load Error:", err);
-                statusText.innerText = "Initialization Failed!";
-                errorMessage.innerText = "Error: " + err.toString() + "\nMake sure you have run the build using `wasm-pack build --target web` first.";
-                errorMessage.style.display = "block";
-            }
+        function setEnabled(enabled) {
+            scrambleInput.disabled = !enabled;
+            solveBtn.disabled = !enabled;
+            randomBtn.disabled = !enabled;
         }
+
+        function showError(message) {
+            errorMessage.innerText = message;
+            errorMessage.style.display = "block";
+        }
+
+        let ready = false;
+
+        function fail(message) {
+            if (ready) {
+                setEnabled(true);
+            } else {
+                statusText.innerText = "Initialization Failed!";
+            }
+            showError("Error: " + message);
+        }
+
+        function showResult({ solution, duration }) {
+            setEnabled(true);
+            if (solution === undefined) {
+                showError("Invalid scramble! Please verify all moves are valid (e.g. U, R, F2, L').");
+                return;
+            }
+            const moves = solution ? solution.split(' ').length : 0;
+            solutionBox.innerText = solution || "Already solved";
+            moveCountStat.innerText = `${moves} moves`;
+            timeStat.innerText = `${duration.toFixed(2)} ms`;
+            resultSection.style.display = "block";
+        }
+
+        // The solver runs in a worker so the page stays responsive.
+        const worker = new Worker('./worker.js', { type: 'module' });
+        worker.onerror = (e) => fail(e.message || "could not load the solver");
+        worker.onmessage = ({ data }) => {
+            if (data.type === 'ready') {
+                ready = true;
+                statusBadge.classList.add('loaded');
+                statusText.innerText = `Ready (Loaded in ${data.initTime.toFixed(0)}ms)`;
+                setEnabled(true);
+            } else if (data.type === 'result') {
+                showResult(data);
+            } else {
+                fail(data.message);
+            }
+        };
 
         // Handle solving
         solveBtn.addEventListener('click', () => {
@@ -396,21 +415,8 @@
             resultSection.style.display = "none";
 
             if (!scramble) return;
-
-            const t0 = performance.now();
-            const solution = solver.solve(scramble);
-            const duration = performance.now() - t0;
-
-            if (solution === null || solution === undefined) {
-                errorMessage.innerText = "Invalid scramble! Please verify all moves are valid (e.g. U, R, F2, L').";
-                errorMessage.style.display = "block";
-            } else {
-                solutionBox.innerText = solution || "Solved (0 moves)";
-                const moves = solution ? solution.split(' ').length : 0;
-                moveCountStat.innerText = `${moves} moves`;
-                timeStat.innerText = `${duration.toFixed(2)} ms`;
-                resultSection.style.display = "block";
-            }
+            setEnabled(false);
+            worker.postMessage(scramble);
         });
 
         // Handle random scramble generation
@@ -419,9 +425,6 @@
             resultSection.style.display = "none";
             errorMessage.style.display = "none";
         });
-
-        // Trigger start
-        start();
     </script>
 </body>
 </html>

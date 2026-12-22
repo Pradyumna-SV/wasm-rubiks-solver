@@ -1,31 +1,34 @@
 # wasm-rubiks-solver
 
-A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves arbitrary scrambles in under 40ms on average with solutions of 22 moves or fewer.
+A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves random scrambles in roughly 20–30 ms on average, with solutions averaging about 20.5 moves (typically 18–22, occasionally 23). Solutions are short but not guaranteed optimal.
 
 ---
 
 ## How it works
 
-Uses Herbert Kociemba's 2-phase algorithm with D4 symmetry group reductions to prune the search space. Redundant branches are eliminated via precomputed allowed-moves tables. The WASM build replaces unavailable system timing APIs with `Date.now()`.
+Uses Herbert Kociemba's 2-phase algorithm: an iterative-deepening search in each phase, pruned with precomputed distance tables. Redundant branches are eliminated via precomputed allowed-moves tables. The WASM build replaces unavailable system timing APIs with `Date.now()`.
 
 **Two initialization modes:**
 
 - **Embedded** — pruning tables (~7.4 MB) are compiled into the binary. Single-file, no network requests at startup.
-- **Dynamic** — tables are passed in as a byte array at runtime, keeping the base WASM bundle under 100 KB.
+- **Dynamic** — tables are passed in as a byte array at runtime via `new WasmSolver(bytes)`. Build without the default `embedded-tables` feature (see below) to get a WASM file of about 45 KB, and serve `pruning_tables.bin` separately.
 
 ---
 
 ## Benchmarks
 
-100 random scrambles, length 25, parallel solves on Intel Core i7-1255U (10-core, 12th Gen):
+1,000 random cubes (60 random turns each), solved one at a time on a single thread, native build, Intel Core i7-1255U:
 
 | Metric | Result |
 |---|---|
-| Average solve time | 37.88 ms |
-| Table init time | 18.27 ms |
-| Success rate | 100/100 |
-| Average solution length | 20.5 moves |
-| Maximum solution length | 22 moves |
+| Solved | 1000/1000 |
+| Mean solve time | 20 ms |
+| Median / 95th percentile | 15 ms / 45 ms |
+| Slowest solve | 359 ms |
+| Average solution length | 20.55 moves |
+| Maximum solution length | 23 moves |
+
+The WASM build averaged about 30 ms over 300 scrambles in Node 18.
 
 ---
 
@@ -60,7 +63,7 @@ wasm-rubiks-solver = "0.1.0"
 ```
 
 ```rust
-use wasm_rubiks_solver::{CubeState, DominoSolver};
+use wasm_rubiks_solver::{CubeState, DominoSolver, Move};
 
 fn main() {
     let solver = DominoSolver::new();
@@ -90,9 +93,17 @@ cargo install wasm-pack
 # Build WASM package (output in ./pkg/)
 wasm-pack build --target web --release
 
+# Same, without the embedded tables (dynamic mode only)
+wasm-pack build --target web --release -- --no-default-features
+
+# Run the tests
+cargo test
+
 # Run benchmarks
 cargo run --release -- competition
 ```
+
+The WASM build embeds `pruning_tables.bin`, which is checked in. If you change the table layout or semantics, bump `TABLE_MAGIC` in `src/lib.rs`, run `cargo run --release` from the repo root to regenerate the file, and commit it before rebuilding the WASM package. `cargo test` fails if the file is out of date.
 
 ---
 
