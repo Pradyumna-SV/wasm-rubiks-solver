@@ -3,13 +3,15 @@ import init, { WasmSolver } from './pkg/wasm_rubiks_solver.js';
 
 let solver = null;
 
-self.onmessage = ({ data: scramble }) => {
+// Takes { scramble } or { facelets }; see WasmSolver for the formats.
+self.onmessage = ({ data: { scramble, facelets } }) => {
     try {
         const t0 = performance.now();
-        const solution = solver.solve(scramble);
+        const solution = facelets === undefined ? solver.solve(scramble) : solver.solve_facelets(facelets);
         self.postMessage({ type: 'result', solution, duration: performance.now() - t0 });
     } catch (err) {
-        self.postMessage({ type: 'error', message: String(err) });
+        // The solver throws plain strings for cubes it rejects; anything else is a real failure.
+        self.postMessage({ type: typeof err === 'string' ? 'invalid' : 'error', message: String(err) });
     }
 };
 

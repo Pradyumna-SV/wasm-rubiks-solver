@@ -60,6 +60,33 @@ export class WasmSolver {
         }
         return v2;
     }
+    /**
+     * Solve a cube given as 54 stickers in the order U, R, F, D, L, B (9 per face, read left to
+     * right and top to bottom), each named by the face whose centre has that colour.
+     * Throws a message describing the problem if this is not a solvable cube.
+     * @param {string} facelets
+     * @returns {string}
+     */
+    solve_facelets(facelets) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(facelets, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmsolver_solve_facelets(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
 }
 if (Symbol.dispose) WasmSolver.prototype[Symbol.dispose] = WasmSolver.prototype.free;
 function __wbg_get_imports() {

@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 use std::time::Duration;
-use wasm_rubiks_solver::{parse_moves, CubeState, DominoSolver, Move, PHASE1_MOVES};
+use wasm_rubiks_solver::{format_moves, parse_moves, CubeState, DominoSolver, Move, PHASE1_MOVES};
 
 const TABLES: &[u8] = include_bytes!("../pruning_tables.bin");
 
@@ -40,7 +40,7 @@ fn turns_have_the_right_order() {
         assert!(four.is_solved(), "{m:?} x4");
         assert!(!CubeState::new().apply_moves(&[m]).is_solved(), "{m:?}");
     }
-    // Known orders of short sequences, which pin the faces relative to each other.
+    // Known orders of short sequences. The 3D model in tests/facelets.rs checks directions.
     for (sequence, order) in [("R U R' U'", 6), ("R U", 105), ("R U'", 63), ("R2 U2", 6), ("R L", 4)] {
         let moves = parse_moves(sequence).unwrap();
         let mut cube = CubeState::new();
@@ -68,6 +68,7 @@ fn parses_every_move_and_rejects_junk() {
     }
     assert_eq!(parse_moves("  R  U2\tF' "), Some(vec![Move::R, Move::U2, Move::F3]));
     assert_eq!(parse_moves(""), Some(vec![]));
+    assert_eq!(format_moves(&[Move::R, Move::U2, Move::F3]), "R U2 F'");
     for bad in ["r", "R4", "X", "R U Q", "RU", "R''"] {
         assert_eq!(parse_moves(bad), None, "{bad}");
     }

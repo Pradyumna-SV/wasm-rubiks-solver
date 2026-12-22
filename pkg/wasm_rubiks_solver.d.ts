@@ -17,6 +17,12 @@ export class WasmSolver {
      * Returns the space-separated solution moves, or None/null if no solution is found or the scramble is invalid.
      */
     solve(scramble: string): string | undefined;
+    /**
+     * Solve a cube given as 54 stickers in the order U, R, F, D, L, B (9 per face, read left to
+     * right and top to bottom), each named by the face whose centre has that colour.
+     * Throws a message describing the problem if this is not a solvable cube.
+     */
+    solve_facelets(facelets: string): string;
 }
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
@@ -27,6 +33,7 @@ export interface InitOutput {
     readonly wasmsolver_new_embedded: () => [number, number, number];
     readonly wasmsolver_new_with_bytes: (a: number, b: number) => [number, number, number];
     readonly wasmsolver_solve: (a: number, b: number, c: number) => [number, number];
+    readonly wasmsolver_solve_facelets: (a: number, b: number, c: number) => [number, number, number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

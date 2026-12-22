@@ -50,7 +50,7 @@ const PRUNE_UNKNOWN: u8 = u8::MAX;
 
 const TABLE_CACHE_PATH: &str = "pruning_tables.bin";
 /// Bump whenever table layout or semantics change to force regeneration.
-const TABLE_MAGIC: &[u8; 12] = b"RUBIK2PH_V4\0";
+const TABLE_MAGIC: &[u8; 12] = b"RUBIK2PH_V5\0";
 /// Combined Phase-2 edge prune table size: ud (40320) × slice_ep (24).
 const PHASE2_UD_SLICE_EP_SIZE: usize = UD_EDGE_PERMUTATION_COUNT * SLICE_EDGE_PERMUTATION_COUNT;
 /// Combined Phase-2 corner prune table size: cp (40320) × slice_ep (24).
@@ -121,6 +121,11 @@ impl std::str::FromStr for Move {
 /// Returns `None` if any token is not a valid move.
 pub fn parse_moves(s: &str) -> Option<Vec<Move>> {
     s.split_whitespace().map(|word| word.parse().ok()).collect()
+}
+
+/// Formats moves in the notation [`parse_moves`] reads.
+pub fn format_moves(moves: &[Move]) -> String {
+    moves.iter().map(|m| m.to_str()).collect::<Vec<_>>().join(" ")
 }
 
 pub const PHASE1_MOVES: [Move; PHASE1_MOVE_COUNT] = [
@@ -310,6 +315,133 @@ impl CubeState {
         let mut s = *self;
         for &m in moves { s.apply_move(m); }
         s
+    }
+}
+
+// ---------- Facelets ----------
+// 54 stickers in the order U1..U9, R1..R9, F1..F9, D1..D9, L1..L9, B1..B9. Each face reads
+// left to right, top to bottom, as in the usual unfolded net (U above F, D below F, B right of R).
+
+const FACE_LETTERS: [char; 6] = ['U', 'R', 'F', 'D', 'L', 'B'];
+
+/// Sticker positions of each corner, U/D sticker first, then clockwise.
+const CORNER_FACELETS: [[usize; 3]; 8] = [
+    [8, 9, 20],   // URF
+    [6, 18, 38],  // UFL
+    [0, 36, 47],  // ULB
+    [2, 45, 11],  // UBR
+    [29, 26, 15], // DFR
+    [27, 44, 24], // DLF
+    [33, 53, 42], // DBL
+    [35, 17, 51], // DRB
+];
+
+/// Sticker positions of each edge, reference sticker first.
+const EDGE_FACELETS: [[usize; 2]; 12] = [
+    [7, 19],  // UF
+    [5, 10],  // UR
+    [1, 46],  // UB
+    [3, 37],  // UL
+    [28, 25], // DF
+    [32, 16], // DR
+    [34, 52], // DB
+    [30, 43], // DL
+    [23, 12], // FR
+    [21, 41], // FL
+    [48, 14], // BR
+    [50, 39], // BL
+];
+
+/// Finds which piece has these stickers, and how far it is rotated.
+fn identify_piece<const N: usize>(stickers: [usize; N], pieces: &[[usize; N]]) -> Option<(u8, u8)> {
+    pieces.iter().enumerate().find_map(|(piece, home)| {
+        (0..N)
+            .find(|&twist| (0..N).all(|n| stickers[(n + twist) % N] == home[n] / 9))
+            .map(|twist| (piece as u8, twist as u8))
+    })
+}
+
+fn face_names(faces: &[usize]) -> String {
+    faces.iter().map(|&f| FACE_LETTERS[f].to_string()).collect::<Vec<_>>().join("-")
+}
+
+impl CubeState {
+    /// Reads a cube from its 54 stickers, each named by the face whose centre has that colour
+    /// (`U`, `R`, `F`, `D`, `L` or `B`), listed face by face in that order.
+    /// The error describes what is wrong if this is not a solvable cube.
+    pub fn from_facelets(facelets: &str) -> Result<Self, String> {
+        let faces: Vec<usize> = facelets
+            .chars()
+            .map(|c| {
+                FACE_LETTERS.iter().position(|&f| f == c)
+                    .ok_or_else(|| format!("'{c}' is not a face; use U, R, F, D, L or B."))
+            })
+            .collect::<Result<_, _>>()?;
+        if faces.len() != 54 {
+            return Err(format!("Expected 54 stickers, got {}.", faces.len()));
+        }
+        for (face, letter) in FACE_LETTERS.iter().enumerate() {
+            if faces[face * 9 + 4] != face {
+                return Err(format!("The centre of the {letter} face must be {letter}."));
+            }
+            let count = faces.iter().filter(|&&f| f == face).count();
+            if count != 9 {
+                return Err(format!("Each colour must appear 9 times, but {letter} appears {count} times."));
+            }
+        }
+
+        let mut cube = Self::new();
+        let mut corner_at = [const { None }; 8];
+        for (i, positions) in CORNER_FACELETS.iter().enumerate() {
+            let place = face_names(&positions.map(|p| p / 9));
+            let (piece, twist) = identify_piece(positions.map(|p| faces[p]), &CORNER_FACELETS)
+                .ok_or_else(|| format!("The {place} corner has colours no real corner has."))?;
+            if let Some(other) = corner_at[piece as usize].replace(place.clone()) {
+                return Err(format!("The {other} and {place} corners are the same piece."));
+            }
+            cube.cp[i] = piece;
+            cube.co[i] = twist;
+        }
+        let mut edge_at = [const { None }; 12];
+        for (i, positions) in EDGE_FACELETS.iter().enumerate() {
+            let place = face_names(&positions.map(|p| p / 9));
+            let (piece, flip) = identify_piece(positions.map(|p| faces[p]), &EDGE_FACELETS)
+                .ok_or_else(|| format!("The {place} edge has colours no real edge has."))?;
+            if let Some(other) = edge_at[piece as usize].replace(place.clone()) {
+                return Err(format!("The {other} and {place} edges are the same piece."));
+            }
+            cube.ep[i] = piece;
+            cube.eo[i] = flip;
+        }
+
+        let problem = if cube.co.iter().sum::<u8>() % 3 != 0 {
+            "a corner is twisted in place"
+        } else if cube.eo.iter().sum::<u8>() % 2 != 0 {
+            "an edge is flipped in place"
+        } else if !cube.is_solvable() {
+            "two pieces are swapped"
+        } else {
+            return Ok(cube);
+        };
+        Err(format!(
+            "This cube can't be solved by turning: {problem}. Check the stickers, or the cube may have been reassembled wrongly."
+        ))
+    }
+
+    /// The 54 stickers of this cube, in the format [`Self::from_facelets`] reads.
+    pub fn to_facelets(&self) -> String {
+        let mut faces: [usize; 54] = std::array::from_fn(|i| i / 9);
+        for (i, positions) in CORNER_FACELETS.iter().enumerate() {
+            for n in 0..3 {
+                faces[positions[(n + self.co[i] as usize) % 3]] = CORNER_FACELETS[self.cp[i] as usize][n] / 9;
+            }
+        }
+        for (i, positions) in EDGE_FACELETS.iter().enumerate() {
+            for n in 0..2 {
+                faces[positions[(n + self.eo[i] as usize) % 2]] = EDGE_FACELETS[self.ep[i] as usize][n] / 9;
+            }
+        }
+        faces.iter().map(|&f| FACE_LETTERS[f]).collect()
     }
 }
 
@@ -893,9 +1025,17 @@ impl WasmSolver {
     /// Returns the space-separated solution moves, or None/null if no solution is found or the scramble is invalid.
     pub fn solve(&self, scramble: &str) -> Option<String> {
         let cube = CubeState::new().apply_moves(&parse_moves(scramble)?);
-        let solution = self.solver.solve(&cube)?;
-        let move_strs: Vec<&str> = solution.iter().map(|&m| m.to_str()).collect();
-        Some(move_strs.join(" "))
+        self.solver.solve(&cube).map(|solution| format_moves(&solution))
+    }
+
+    /// Solve a cube given as 54 stickers in the order U, R, F, D, L, B (9 per face, read left to
+    /// right and top to bottom), each named by the face whose centre has that colour.
+    /// Throws a message describing the problem if this is not a solvable cube.
+    pub fn solve_facelets(&self, facelets: &str) -> Result<String, String> {
+        let cube = CubeState::from_facelets(facelets)?;
+        self.solver.solve(&cube)
+            .map(|solution| format_moves(&solution))
+            .ok_or_else(|| "No solution found.".to_string())
     }
 }
 
@@ -1005,9 +1145,9 @@ fn should_stop_search(stats: &mut SolveStats, t0: Instant, limit: Option<Duratio
 
 const BASE_MOVES: [CubeState; 6] = [
     // U
-    CubeState { ep:[3,0,1,2,4,5,6,7,8,9,10,11], eo:[0;12], cp:[3,0,1,2,4,5,6,7], co:[0;8] },
+    CubeState { ep:[1,2,3,0,4,5,6,7,8,9,10,11], eo:[0;12], cp:[3,0,1,2,4,5,6,7], co:[0;8] },
     // D
-    CubeState { ep:[0,1,2,3,5,6,7,4,8,9,10,11], eo:[0;12], cp:[0,1,2,3,5,6,7,4], co:[0;8] },
+    CubeState { ep:[0,1,2,3,7,4,5,6,8,9,10,11], eo:[0;12], cp:[0,1,2,3,5,6,7,4], co:[0;8] },
     // F
     CubeState {
         ep:[9,1,2,3,8,5,6,7,0,4,10,11], eo:[1,0,0,0,1,0,0,0,1,1,0,0],

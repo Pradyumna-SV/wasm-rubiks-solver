@@ -200,6 +200,101 @@
             margin-top: 10px;
         }
 
+        [hidden] {
+            display: none !important;
+        }
+
+        .modes {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 24px;
+        }
+
+        .modes button {
+            flex: 1;
+            padding: 10px 16px;
+            background: transparent;
+            color: var(--text-secondary);
+            border: 1px solid var(--border-color);
+        }
+
+        .modes button[aria-pressed="true"] {
+            background: rgba(59, 130, 246, 0.15);
+            border-color: var(--primary-glow);
+            color: var(--text-primary);
+        }
+
+        .hint {
+            color: var(--text-secondary);
+            line-height: 1.5;
+            margin-bottom: 16px;
+        }
+
+        .palette {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 20px;
+        }
+
+        .palette button {
+            padding: 6px 12px 6px 6px;
+            border-radius: 10px;
+            font-size: 0.85rem;
+            background: transparent;
+            color: var(--text-secondary);
+            border: 1px solid var(--border-color);
+        }
+
+        .palette button[aria-pressed="true"] {
+            border-color: var(--text-primary);
+            color: var(--text-primary);
+        }
+
+        .swatch {
+            width: 24px;
+            height: 24px;
+            border-radius: 6px;
+        }
+
+        .net {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 8px;
+            margin-bottom: 20px;
+            touch-action: manipulation;
+            user-select: none;
+        }
+
+        .face {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 2px;
+        }
+
+        .sticker {
+            aspect-ratio: 1;
+            min-width: 0;
+            padding: 0;
+            border-radius: 4px;
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            background: rgba(255, 255, 255, 0.05);
+            color: #111;
+            font-size: 0.8rem;
+        }
+
+        .sticker:disabled {
+            opacity: 1;
+            cursor: default;
+        }
+
+        .sticker:focus-visible,
+        .palette button:focus-visible,
+        .modes button:focus-visible {
+            outline: 2px solid var(--primary-glow);
+            outline-offset: 2px;
+        }
+
         .result-section {
             margin-top: 30px;
             padding-top: 30px;
@@ -265,6 +360,21 @@
             margin-top: 20px;
             display: none;
         }
+
+        @media (max-width: 600px) {
+            .container {
+                width: 100%;
+                padding: 24px 8px;
+            }
+
+            .card {
+                padding: 20px 12px;
+            }
+
+            .net {
+                gap: 4px;
+            }
+        }
     </style>
 </head>
 <body>
@@ -281,20 +391,41 @@
                 <span id="statusText">Loading WebAssembly...</span>
             </div>
 
-            <div class="input-group">
-                <label for="scrambleInput">Enter Scramble</label>
-                <div class="input-wrapper">
-                    <input type="text" id="scrambleInput" placeholder="e.g., R U R' U' F' U2 F" disabled>
+            <div class="modes">
+                <button id="scrambleMode" aria-pressed="true">Scramble</button>
+                <button id="colourMode" aria-pressed="false">Cube colours</button>
+            </div>
+
+            <div id="scramblePanel">
+                <div class="input-group">
+                    <label for="scrambleInput">Enter Scramble</label>
+                    <div class="input-wrapper">
+                        <input type="text" id="scrambleInput" placeholder="e.g., R U R' U' F' U2 F" disabled>
+                    </div>
+                </div>
+
+                <div class="actions">
+                    <button id="solveBtn" class="btn-primary" disabled>
+                        <span>Solve Scramble</span>
+                    </button>
+                    <button id="randomBtn" class="btn-secondary" disabled>
+                        <span>Random Scramble</span>
+                    </button>
                 </div>
             </div>
 
-            <div class="actions">
-                <button id="solveBtn" class="btn-primary" disabled>
-                    <span>Solve Scramble</span>
-                </button>
-                <button id="randomBtn" class="btn-secondary" disabled>
-                    <span>Random Scramble</span>
-                </button>
+            <div id="colourPanel" hidden>
+                <p class="hint">Hold your cube with the white centre on top and the green centre facing you. Pick a colour, then click or drag over the stickers. Keep the same grip when you follow the solution.</p>
+                <div id="palette" class="palette"></div>
+                <div id="net" class="net"></div>
+                <div class="actions">
+                    <button id="solveColoursBtn" class="btn-primary" disabled>
+                        <span>Solve Cube</span>
+                    </button>
+                    <button id="clearBtn" class="btn-secondary" disabled>
+                        <span>Clear</span>
+                    </button>
+                </div>
             </div>
 
             <div id="errorMessage" class="error-message"></div>
@@ -357,7 +488,110 @@
             return scramble.join(' ');
         }
 
+        // Faces in the order the solver reads them, with where each sits in the unfolded net.
+        const FACES = [
+            { letter: 'U', colour: 'White',  css: '#f8fafc', row: 1, column: 2 },
+            { letter: 'R', colour: 'Red',    css: '#dc2626', row: 2, column: 3 },
+            { letter: 'F', colour: 'Green',  css: '#22c55e', row: 2, column: 2 },
+            { letter: 'D', colour: 'Yellow', css: '#fde047', row: 3, column: 2 },
+            { letter: 'L', colour: 'Orange', css: '#fb923c', row: 2, column: 1 },
+            { letter: 'B', colour: 'Blue',   css: '#3b82f6', row: 2, column: 4 },
+        ];
+        const scrambleMode = document.getElementById('scrambleMode');
+        const colourMode = document.getElementById('colourMode');
+        const solveColoursBtn = document.getElementById('solveColoursBtn');
+        const clearBtn = document.getElementById('clearBtn');
+
+        const stickers = []; // { button, face } where face is an index into FACES, or null
+        const paletteButtons = [];
+        let selected = 0;
+
+        function clearMessages() {
+            errorMessage.style.display = "none";
+            resultSection.style.display = "none";
+        }
+
+        function setSticker(index, face) {
+            const sticker = stickers[index];
+            sticker.face = face;
+            sticker.button.style.background = face === null ? '' : FACES[face].css;
+            const position = FACES[Math.floor(index / 9)].letter + (index % 9 + 1);
+            sticker.button.setAttribute('aria-label', `${position}: ${face === null ? 'empty' : FACES[face].colour}`);
+        }
+
+        function countOf(face) {
+            return stickers.filter((s) => s.face === face).length;
+        }
+
+        function updatePalette() {
+            paletteButtons.forEach(({ button, label }, face) => {
+                button.setAttribute('aria-pressed', face === selected);
+                label.innerText = `${FACES[face].colour} ${countOf(face)}/9`;
+            });
+        }
+
+        function paint(index) {
+            if (index % 9 === 4 || solveColoursBtn.disabled) return;
+            clearMessages();
+            setSticker(index, selected);
+            updatePalette();
+        }
+
+        function clearColours() {
+            clearMessages();
+            stickers.forEach((_, i) => setSticker(i, i % 9 === 4 ? Math.floor(i / 9) : null));
+            updatePalette();
+        }
+
+        FACES.forEach((face, f) => {
+            const button = document.createElement('button');
+            const swatch = document.createElement('span');
+            const label = document.createElement('span');
+            swatch.className = 'swatch';
+            swatch.style.background = face.css;
+            button.append(swatch, label);
+            button.addEventListener('click', () => { selected = f; updatePalette(); });
+            document.getElementById('palette').append(button);
+            paletteButtons.push({ button, label });
+
+            const grid = document.createElement('div');
+            grid.className = 'face';
+            grid.style.gridArea = `${face.row} / ${face.column}`;
+            for (let i = 0; i < 9; i++) {
+                const index = f * 9 + i;
+                const sticker = document.createElement('button');
+                sticker.className = 'sticker';
+                if (i === 4) {
+                    sticker.innerText = face.letter;
+                    sticker.disabled = true;
+                }
+                // pointerdown starts a drag; click also covers the keyboard.
+                sticker.addEventListener('pointerdown', () => paint(index));
+                sticker.addEventListener('pointerenter', (e) => { if (e.buttons === 1) paint(index); });
+                sticker.addEventListener('click', () => paint(index));
+                sticker.addEventListener('dragstart', (e) => e.preventDefault());
+                grid.append(sticker);
+                stickers.push({ button: sticker, face: null });
+            }
+            document.getElementById('net').append(grid);
+        });
+        clearColours();
+
+        function setMode(colours) {
+            clearMessages();
+            document.getElementById('scramblePanel').hidden = colours;
+            document.getElementById('colourPanel').hidden = !colours;
+            scrambleMode.setAttribute('aria-pressed', !colours);
+            colourMode.setAttribute('aria-pressed', colours);
+        }
+        scrambleMode.addEventListener('click', () => setMode(false));
+        colourMode.addEventListener('click', () => setMode(true));
+
         function setEnabled(enabled) {
+            solveColoursBtn.disabled = !enabled;
+            clearBtn.disabled = !enabled;
+            scrambleMode.disabled = !enabled;
+            colourMode.disabled = !enabled;
             scrambleInput.disabled = !enabled;
             solveBtn.disabled = !enabled;
             randomBtn.disabled = !enabled;
@@ -401,6 +635,9 @@
                 statusBadge.classList.add('loaded');
                 statusText.innerText = `Ready (Loaded in ${data.initTime.toFixed(0)}ms)`;
                 setEnabled(true);
+            } else if (data.type === 'invalid') {
+                setEnabled(true);
+                showError(data.message);
             } else if (data.type === 'result') {
                 showResult(data);
             } else {
@@ -411,13 +648,30 @@
         // Handle solving
         solveBtn.addEventListener('click', () => {
             const scramble = scrambleInput.value.trim();
-            errorMessage.style.display = "none";
-            resultSection.style.display = "none";
+            clearMessages();
 
             if (!scramble) return;
             setEnabled(false);
-            worker.postMessage(scramble);
+            worker.postMessage({ scramble });
         });
+
+        solveColoursBtn.addEventListener('click', () => {
+            clearMessages();
+            const empty = countOf(null);
+            if (empty > 0) {
+                showError(`${empty} sticker${empty === 1 ? ' is' : 's are'} still empty.`);
+                return;
+            }
+            const wrong = FACES.findIndex((_, f) => countOf(f) !== 9);
+            if (wrong >= 0) {
+                showError(`Each colour must appear 9 times, but ${FACES[wrong].colour.toLowerCase()} appears ${countOf(wrong)} times.`);
+                return;
+            }
+            setEnabled(false);
+            worker.postMessage({ facelets: stickers.map((s) => FACES[s.face].letter).join('') });
+        });
+
+        clearBtn.addEventListener('click', clearColours);
 
         // Handle random scramble generation
         randomBtn.addEventListener('click', () => {

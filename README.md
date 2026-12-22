@@ -1,6 +1,6 @@
 # wasm-rubiks-solver
 
-A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves random scrambles in roughly 20–30 ms on average, with solutions averaging about 20.5 moves (typically 18–22, occasionally 23). Solutions are short but not guaranteed optimal.
+A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves random scrambles in roughly 25–35 ms on average, with solutions averaging about 20.8 moves (typically 19–22, occasionally up to 24). Solutions are short but not guaranteed optimal.
 
 ---
 
@@ -22,11 +22,11 @@ Uses Herbert Kociemba's 2-phase algorithm: an iterative-deepening search in each
 | Metric | Result |
 |---|---|
 | Solved | 1000/1000 |
-| Mean solve time | 20 ms |
-| Median / 95th percentile | 15 ms / 45 ms |
-| Slowest solve | 359 ms |
-| Average solution length | 20.55 moves |
-| Maximum solution length | 23 moves |
+| Mean solve time | 25 ms |
+| Median / 95th percentile | 19 ms / 46 ms |
+| Slowest solve | 369 ms |
+| Average solution length | 20.77 moves |
+| Maximum solution length | 24 moves |
 
 The WASM build averaged about 30 ms over 300 scrambles in Node 18.
 
@@ -49,9 +49,17 @@ async function run() {
     const scramble = "R U R' U' F' U2 F";
     const solution = solver.solve(scramble);
 
-    console.log(`Solution: ${solution}`); // e.g. "F U2 F' U R U' R'"
+    console.log(`Solution: ${solution}`);
+
+    // Or describe a real cube by its 54 stickers: the U, R, F, D, L and B faces in turn, each read
+    // left to right, top to bottom. Name each sticker by the face whose centre has that colour.
+    // Throws a message saying what is wrong if the cube is not solvable.
+    const facelets = "UUFUUFUUFRRRRRRRRRFFDFFDFFDDDBDDBDDBLLLLLLLLLUBBUBBUBB";
+    console.log(solver.solve_facelets(facelets)); // "R'"
 }
 ```
+
+From Rust, use `CubeState::from_facelets` and `CubeState::to_facelets`.
 
 ---
 
