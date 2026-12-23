@@ -9,9 +9,9 @@
 - The new tables left out some positions that have several equivalent descriptions, which hid about 30% of the results of phase 1. This never affected whether a solution was correct.
 
 ### Changed
-- Solving is about 50 times faster natively and 17 times faster in WebAssembly, despite the shorter solutions. 99% of random cubes take less than 3 ms natively, and the slowest of 100,000 took 46 ms.
+- Solving is about 50 times faster natively and 18 times faster in WebAssembly, despite the shorter solutions. 99% of random cubes take less than 3 ms natively, and the slowest of 100,000 took 94 ms.
 - Native builds use all cores for all but the easiest cubes, so the solution found can vary from call to call.
-- The WASM build uses 3.93 MB of memory instead of 16.2 MB, and starts in about 0.1 s. The file is 3.3 MB.
+- The WASM build uses 2.82 MB of memory instead of 16.2 MB, and starts in about 0.1 s. The file is 2.3 MB.
 - The WASM build needs a browser with WebAssembly SIMD (Chrome 91, Firefox 89, Safari 16.4 or later).
 
 ### Changed (breaking)

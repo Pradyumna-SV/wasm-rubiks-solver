@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [features]
 default = ["embedded-tables"]
-# Compile pruning_tables.bin into the WASM binary (adds about 3.2 MB).
+# Compile pruning_tables.bin into the WASM binary (adds about 2.2 MB).
 embedded-tables = []
 
 [dependencies]
