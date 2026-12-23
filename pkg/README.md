@@ -15,7 +15,7 @@ Uses Herbert Kociemba's 2-phase algorithm, with four additions that do most of t
 
 The search does not stop at a solution longer than 20 moves. Native builds search all but the easiest cubes on all cores. A few very symmetric cubes take much longer than nearly any random one: the superflip takes about 20 ms natively and 0.3 s in WebAssembly, and the slowest one tried took 0.6 s and 3 s. Use `solve_profiled_with_time_limit` in Rust if that matters.
 
-The tables take 3.2 MB. The WASM build with embedded tables uses 3.93 MB of memory in total.
+The tables take 3.7 MB: 3.2 MB from a file, and the rest built at startup. The WASM build with embedded tables uses 3.93 MB of memory in total.
 
 **Two initialization modes:**
 
@@ -41,6 +41,19 @@ The tables take 3.2 MB. The WASM build with embedded tables uses 3.93 MB of memo
 The WASM build averaged 1.8 ms over 25,000 scrambles in Node 18, with a median of 0.6 ms, a 99th percentile of 19 ms and a maximum of 83 ms. It always uses a single thread.
 
 On x86-64, build with `-C target-feature=+ssse3` in `RUSTFLAGS`, as this repo does. Without it the average is about 20% higher.
+
+### Compared with other solvers
+
+The 10,000 random cubes in rob-twophase's `bench.cubes`, at most 20 moves, all run on the same laptop (i7-1255U). Every solution was checked. On one thread:
+
+| Solver | Mean | Median | 99th percentile | Slowest | Tables |
+|---|---|---|---|---|---|
+| This solver | 1.53 ms | 0.51 ms | 15 ms | 137 ms | 3.7 MB |
+| [min2phase](https://github.com/cs0x7f/min2phase) (Java) | 6.3 ms | 1.4 ms | 74 ms | 1,231 ms | 1.0 MB |
+| [rob-twophase](https://github.com/efrantar/rob-twophase) | 1.07 ms | 0.16 ms | 15 ms | 228 ms | 676 MB |
+| [cube20src](https://github.com/rokicki/cube20src) | 1.00 ms | 0.27 ms | 12 ms | 175 ms | 737 MB |
+
+With all cores on one cube, this solver averages 0.49 ms and rob-twophase 0.31 ms, or 0.74 ms including the time it takes to start its threads. The other two solve each cube on one thread. Part of the gap to min2phase may be due to the language. Times were measured in microseconds inside each program, after a warm-up. They vary by a few percent between runs.
 
 The WASM build needs a browser with WebAssembly SIMD (Chrome 91, Firefox 89, Safari 16.4 or later).
 
