@@ -1,25 +1,26 @@
 # wasm-rubiks-solver
 
-A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves any cube in at most 20 moves, the fewest that is always enough. Random scrambles take about 1.1 ms on average (1.7 ms in WebAssembly), and half of them about 0.4 ms or less. Solutions are not guaranteed to be the shortest possible.
+A 2-phase Rubik's Cube solver written in Rust, compiled to WebAssembly. Solves any cube in at most 20 moves, the fewest that is always enough. Random scrambles take about 0.5 ms on average (1.8 ms in WebAssembly), and 99% of them less than 3 ms (20 ms in WebAssembly). Solutions are not guaranteed to be the shortest possible.
 
 ---
 
 ## How it works
 
-Uses Herbert Kociemba's 2-phase algorithm, with three additions that do most of the work:
+Uses Herbert Kociemba's 2-phase algorithm, with four additions that do most of the work:
 
-- **Exact distances near the goal.** All states within 7 moves of the end of phase 1, and within 9 moves of the end of phase 2, are stored in compact hash tables, reduced by the cube's symmetries. Those last moves are pruned almost perfectly.
+- **Near-exact pruning close to the goal.** All states within 7 moves of the end of phase 1, and within 9 moves of the end of phase 2, are stored in compact hash tables and Bloom filters, reduced by the cube's symmetries. Those last moves are pruned almost perfectly, and the last 5 moves of phase 1 are read from a list instead of searched.
+- **Promising states first.** Farther from the end of phase 1, a small table predicts which states lead to many results. Those are searched first.
 - **Six searches in one.** The cube and its inverse are each searched along three axes, side by side.
-- **Closing moves.** Besides plain two-phase solutions, the search looks for ones that end with up to four extra moves after phase 2. Trying these is much cheaper than searching phase 1 deeper.
+- **Closing moves.** Besides plain two-phase solutions, the search looks for ones that end with up to six extra moves after phase 2. Trying these is much cheaper than searching phase 1 deeper.
 
-The search does not stop at a solution longer than 20 moves. Native builds search the hardest cubes, about one in 30, on all cores. A few very symmetric cubes still take much longer than any random one: the superflip takes about 0.6 s natively and 1.1 s in WebAssembly, and the slowest found so far took 2.9 s. Use `solve_profiled_with_time_limit` in Rust if that matters.
+The search does not stop at a solution longer than 20 moves. Native builds search all but the easiest cubes on all cores. A few very symmetric cubes take much longer than nearly any random one: the superflip takes about 20 ms natively and 0.3 s in WebAssembly, and the slowest one tried took 0.6 s and 3 s. Use `solve_profiled_with_time_limit` in Rust if that matters.
 
-The solver uses about 9.5 MB of tables. The WASM build uses 9.9 MB of memory in total.
+The tables take 3.2 MB. The WASM build with embedded tables uses 3.93 MB of memory in total.
 
 **Two initialization modes:**
 
-- **Embedded** — the tables that are slow to compute (~8 MB) are compiled into the binary. The rest are generated at startup, in about 0.15 s.
-- **Dynamic** — tables are passed in as a byte array at runtime via `new WasmSolver(bytes)`. Build without the default `embedded-tables` feature (see below) to get a WASM file of about 90 KB, and serve `pruning_tables.bin` separately.
+- **Embedded** — the tables that are slow to compute (3.2 MB) are compiled into the binary. The rest are generated at startup, in about 0.1 s.
+- **Dynamic** — tables are passed in as a byte array at runtime via `new WasmSolver(bytes)`. Build without the default `embedded-tables` feature (see below) to get a WASM file of about 125 KB, and serve `pruning_tables.bin` separately.
 
 ---
 
@@ -30,13 +31,16 @@ The solver uses about 9.5 MB of tables. The WASM build uses 9.9 MB of memory in 
 | Metric | Result |
 |---|---|
 | Solved | 100,000/100,000 |
-| Mean solve time | 1.1 ms |
-| Median / 99th percentile | 0.38 ms / 10 ms |
-| Slowest solve | 36 ms |
+| Mean solve time | 0.48 ms |
+| Median / 99th percentile | 0.31 ms / 2.9 ms |
+| Took over 5 ms | 433 (0.4%) |
+| Slowest solve | 46 ms |
 | Average solution length | 19.78 moves |
 | Maximum solution length | 20 moves |
 
-The WASM build averaged 1.7 ms over 50,000 scrambles in Node 18. About one in 350 took over 40 ms, and the slowest took 93 ms. It always uses a single thread.
+The WASM build averaged 1.8 ms over 25,000 scrambles in Node 18, with a median of 0.6 ms, a 99th percentile of 19 ms and a maximum of 83 ms. It always uses a single thread.
+
+On x86-64, build with `-C target-feature=+ssse3` in `RUSTFLAGS`, as this repo does. Without it the average is about 20% higher.
 
 The WASM build needs a browser with WebAssembly SIMD (Chrome 91, Firefox 89, Safari 16.4 or later).
 
@@ -121,7 +125,7 @@ cargo test
 cargo run --release -- competition
 ```
 
-The WASM build embeds `pruning_tables.bin`, which is checked in. If you change the table layout or semantics, bump `TABLE_MAGIC` in `src/lib.rs`, run `cargo run --release` from the repo root to regenerate the file, and commit it before rebuilding the WASM package. `cargo test` fails if the file is out of date.
+The WASM build embeds `pruning_tables.bin`, which is checked in. If you change the table layout or semantics, bump `TABLE_MAGIC` in `src/solver.rs`, run `cargo run --release` from the repo root to regenerate the file, and commit it before rebuilding the WASM package. `cargo test` fails if the file is out of date.
 
 ---
 

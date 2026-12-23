@@ -1,4 +1,8 @@
-# The solver needs little stack. The default of 1 MB would count towards the page's memory.
 [target.wasm32-unknown-unknown]
-# Vector instructions make table lookups much faster, and every browser since 2023 has them.
+# Vector instructions make the search much faster, and every browser since 2023 has them. The solver
+# needs little stack; the default of 1 MB would count towards the page's memory.
 rustflags = ["-C", "link-arg=-zstack-size=131072", "-C", "target-feature=+simd128"]
+
+[target.'cfg(target_arch = "x86_64")']
+# One instruction to combine two permutations, in every x86 CPU since about 2011.
+rustflags = ["-C", "target-feature=+ssse3"]
